@@ -47,7 +47,7 @@
     ]
   },
   "fuzzing": {
-    "toolkit_ref": "2477ebb85d0eaa3af219563aeee8ad8b68fa73fa"
+    "toolkit_ref": "6f386436b2ac719c80449d37049326bfcfcf84ba"
   },
   "release_contract_python": "3.14",
   "change_scope": {
