@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -17,13 +18,33 @@ from model import Store
 BASE = 'a' * 40
 HEAD = 'b' * 40
 IMAGE = 'ghcr.io/home-assistant/home-assistant:2026.12.0@sha256:' + 'c' * 64
+# A synthetic older pin: the fixture must never read the live values file, which
+# the proposal workflow itself rewrites as soon as the target release lands.
+PREVIOUS = '2026.11.3@sha256:' + 'e' * 64
+
+
+def base_files():
+    """The pinned inputs as they looked before the target release."""
+    values = (ROOT / proposals.VALUES).read_text()
+    backup = (ROOT / proposals.BACKUP).read_text()
+    values, count = re.subn(r'(?m)^  tag:.*$', '  tag: "' + PREVIOUS + '"', values)
+    assert count == 1
+    pinned = 'ghcr.io/home-assistant/home-assistant:' + PREVIOUS
+    backup, count = re.subn(r'(?m)^(\s*image: )"ghcr\.io/home-assistant/home-assistant:[^"]*"',
+                            lambda m: m.group(1) + '"' + pinned + '"', backup)
+    assert count == 2, count
+    return {proposals.VALUES: values, proposals.BACKUP: backup}
+
+
+def _live_base_files():
+    return {path: (ROOT / path).read_text() for path in (proposals.VALUES, proposals.BACKUP)}
 
 
 class FakeGitHub:
     repository = 'example/core-infra'
 
     def __init__(self):
-        self.files = {BASE: {path: (ROOT / path).read_text() for path in (proposals.VALUES, proposals.BACKUP)}}
+        self.files = {BASE: base_files()}
         self.refs = {'main': BASE}
         self.prs = []
         self.merges = []
