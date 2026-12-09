@@ -12,9 +12,12 @@ import time
 from aiohttp import web
 import paho.mqtt.client as mqtt
 
-from model import ACTIVE, Store, public_state
+from model import ACTIVE, Store, public_state, version_tuple
+from recorder_budget import BudgetGuard, supervise_budget
 from runtime import Runtime, image_for, release
-from worker import run
+from worker import Source, run
+
+TASKS = web.AppKey('tasks', set)
 
 
 class Publisher:
@@ -49,7 +52,9 @@ class Publisher:
                 "manufacturer": "ha-homelab", "model": "Approved k3s Core updates"},
         }
         # Deliberately no MQTT command_topic: broker publishers cannot approve deployments.
-        self.client.publish("homeassistant/update/ha_core_updater/config", json.dumps(discovery), qos=1, retain=True)
+        # The native authenticated HA integration owns the entity when enabled.
+        payload = '' if self.settings.get('native_update_entity') else json.dumps(discovery)
+        self.client.publish("homeassistant/update/ha_core_updater/config", payload, qos=1, retain=True)
         if d.get("installed_version"):
             state = {"installed_version": d["installed_version"],
                 "latest_version": d.get("latest_version") or d["installed_version"],
@@ -69,10 +74,13 @@ def create_app(store, runtime, settings, token, worker=run):
     if len(token) < 32:
         raise ValueError("A strong approval token is required")
     app = web.Application(client_max_size=2048)
-    app["tasks"] = set()
+    app[TASKS] = set()
 
     def authorized(request):
-        return hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token)
+        try:
+            return hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token)
+        except TypeError:
+            return False
 
     async def health(request):
         return web.json_response({"status": "ok"})
@@ -87,14 +95,30 @@ def create_app(store, runtime, settings, token, worker=run):
             raise web.HTTPForbidden()
         try:
             body = await request.json()
-            accepted = store.approve(body)
+            try:
+                await asyncio.to_thread(runtime.maintenance_idle)
+                with store.lock:
+                    if guard := app.get('recorder_budget_guard'):
+                        guard.assert_update_idle()
+            except RuntimeError:
+                return web.json_response({"error": "Recorder or HACS maintenance is pending; wait for completion and retry"}, status=423)
+            with store.lock:
+                # Recheck under the approval lock to fence a newly queued purge.
+                try:
+                    if guard := app.get('recorder_budget_guard'):
+                        guard.assert_update_idle()
+                except RuntimeError:
+                    return web.json_response({"error": "Recorder maintenance is pending; retry after completion"}, status=423)
+                accepted = store.approve(body)
         except (ValueError, TypeError, json.JSONDecodeError):
             return web.json_response({"error": "Invalid approval request"}, status=422)
+        except OSError:
+            return web.json_response({"error": "Home Assistant connectivity check failed; retry when connectivity is restored"}, status=503)
         except RuntimeError:
             return web.json_response({"error": "Approval expired, changed or already used"}, status=409)
         task = asyncio.create_task(asyncio.to_thread(worker, store, runtime, settings))
-        app["tasks"].add(task)
-        task.add_done_callback(app["tasks"].discard)
+        app[TASKS].add(task)
+        task.add_done_callback(app[TASKS].discard)
         return web.json_response({"accepted": True, "candidate_id": accepted["candidate_id"],
                                   "target_version": accepted["target_version"]}, status=202)
 
@@ -118,6 +142,31 @@ def create_app(store, runtime, settings, token, worker=run):
         return web.json_response({"offered": True, "candidate_id": offered["candidate_id"],
                                   "target_version": offered["target_version"]}, status=200)
 
+    async def resume_merged(request):
+        if not authorized(request):
+            raise web.HTTPForbidden()
+        from worker import validate_merge_resume
+        from runtime import backup_mode
+        try:
+            body = await request.json()
+            with store.lock:
+                current = store.read()
+                if (not isinstance(body, dict) or set(body) != {'candidate_id', 'target_version'}
+                        or any(body[k] != current.get(k) for k in body)
+                        or current['stage'] != 'recovery_required'):
+                    raise RuntimeError('Recovery identity changed')
+                validate_merge_resume(current, backup_mode(settings))
+                if guard := app.get('recorder_budget_guard'):
+                    guard.assert_update_idle()
+                store.update(stage='preparing', merge_wait_error=current['last_error'], last_error='')
+        except (ValueError, RuntimeError, TypeError):
+            return web.json_response({'error': 'Confirmed merge recovery is unavailable'}, status=409)
+        task = asyncio.create_task(asyncio.to_thread(worker, store, runtime, settings, resume_merged=True))
+        app[TASKS].add(task)
+        task.add_done_callback(app[TASKS].discard)
+        return web.json_response({'accepted': True, 'candidate_id': current['candidate_id']}, status=202)
+
+    app.router.add_post('/resume-merged', resume_merged)
     app.router.add_get("/healthz", health)
     app.router.add_get("/status", status)
     app.router.add_post("/approve", approve)
@@ -136,10 +185,13 @@ async def supervise(app):
             if store.read()["stage"] not in ACTIVE | {"recovery_required"}:
                 try:
                     installed = await asyncio.to_thread(rt.healthy)
-                    target, url = await asyncio.to_thread(release)
+                    target, url = await asyncio.to_thread(release, settings)
                     image = await asyncio.to_thread(image_for, target)
                     base_image = await asyncio.to_thread(rt.image)
-                    store.offer(installed, target, image, base_image, url)
+                    proposal = None
+                    if settings.get('proposal_workflow') and version_tuple(target) > version_tuple(installed):
+                        proposal = await asyncio.to_thread(Source(settings).proposal, image)
+                    store.offer(installed, target, image, base_image, url, proposal=proposal)
                     store.update(check_error="")
                 except Exception as error:
                     # Never put authenticated URLs or raw server output on MQTT.
@@ -150,15 +202,24 @@ async def supervise(app):
 
 
 async def start_background(app):
+    budget = app["settings"].get("recorder_budget", {})
+    guard = None
+    if budget.get("enabled") is True:
+        guard = BudgetGuard(budget, app["runtime"], app["store"])
     app["supervisor"] = asyncio.create_task(supervise(app))
+    if guard is not None:
+        app['recorder_budget_guard'] = guard
+        app["recorder_budget_supervisor"] = asyncio.create_task(supervise_budget(guard))
 
 
 async def stop_background(app):
-    app["supervisor"].cancel()
-    try:
-        await app["supervisor"]
-    except asyncio.CancelledError:
-        pass
+    for name in ("supervisor", "recorder_budget_supervisor"):
+        if task := app.get(name):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 def recover_interrupted(store):

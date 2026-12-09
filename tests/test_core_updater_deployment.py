@@ -78,7 +78,7 @@ class CredentialTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def setUp(self):
-        self.args = argparse.Namespace(namespace='lab', ha_statefulset='custom-ha',
+        self.args = argparse.Namespace(namespace='lab', ha_statefulset='home-assistant',
                                        ha_service='ha-api', mqtt_service='broker', storage_class='local-path')
         self.cluster = {
             'node': 'test-node', 'pvc': 'existing-ha-data', 'subpath': 'config',
@@ -134,11 +134,38 @@ class RenderTests(unittest.TestCase):
 
     def test_worker_settings_cannot_target_a_different_config_volume(self):
         with self.assertRaisesRegex(ValueError, 'config_pvc conflicts'):
-            INSTALL.cluster_settings({'config_pvc': 'some-other-config'}, 'lab', self.cluster)
-        normalized = INSTALL.cluster_settings({}, 'lab', self.cluster)
+            INSTALL.cluster_settings({'config_pvc': 'some-other-config'}, self.args, self.cluster)
+        normalized = INSTALL.cluster_settings({}, self.args, self.cluster)
         self.assertEqual(normalized['namespace'], 'lab')
         self.assertEqual(normalized['config_pvc'], 'existing-ha-data')
         self.assertEqual(normalized['config_subpath'], 'config')
+
+    def test_runtime_endpoints_follow_selected_services_and_namespace(self):
+        settings = INSTALL.cluster_settings({}, self.args, self.cluster)
+        configmap = INSTALL.code_configmap(settings, self.args.namespace)
+        configured = json.loads(configmap['data']['settings.json'])
+        self.assertEqual(configured['ha_url'], 'http://ha-api.lab.svc.cluster.local:8123')
+        self.assertEqual(configured['mqtt_host'], 'broker.lab.svc.cluster.local')
+        self.assertEqual(INSTALL.cluster_settings(dict(settings), self.args, self.cluster), settings)
+        container = self.one('Deployment')['spec']['template']['spec']['containers'][0]
+        self.assertFalse({'HA_URL', 'MQTT_HOST'} & {item['name'] for item in container['env']})
+
+    def test_conflicting_runtime_endpoints_are_rejected(self):
+        for key, value in (
+                ('ha_url', 'http://home-assistant.homeassistant.svc.cluster.local:8123'),
+                ('mqtt_host', 'mosquitto.homeassistant.svc.cluster.local')):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key + ' conflicts'):
+                INSTALL.cluster_settings({key: value}, self.args, self.cluster)
+
+    def test_unsupported_statefulset_is_rejected_before_cluster_access(self):
+        with patch('sys.argv', ['install', '--kubeconfig', '/unused',
+                               '--settings-file', '/unused', '--ha-statefulset', 'custom-ha']), \
+                patch.object(INSTALL, 'Kubectl') as kube, \
+                patch('sys.stderr'):
+            with self.assertRaises(SystemExit) as error:
+                INSTALL.main()
+        self.assertEqual(error.exception.code, 2)
+        kube.assert_not_called()
 
     def test_api_and_ingress_policy_use_discovered_addresses(self):
         policy = self.one('NetworkPolicy', 'ha-core-updater')['spec']
@@ -151,12 +178,31 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(preflight['egress'][1]['to'], policy['egress'][-1]['to'])
         self.assertEqual(preflight['egress'][1]['ports'], [{'protocol': 'TCP', 'port': 443}])
 
+    def test_enabled_recorder_guard_adds_only_an_exact_database_destination(self):
+        self.config['data']['settings.json'] = json.dumps({'recorder_budget': {
+            'enabled': True, 'database_ipv4_cidr': '192.0.2.7/32', 'database_port': 3306}})
+        self.objects = INSTALL.render(self.args, self.cluster, self.config)
+        egress = self.one('NetworkPolicy', 'ha-core-updater')['spec']['egress']
+        self.assertEqual(egress[-2], {
+            'to': [{'ipBlock': {'cidr': '192.0.2.7/32'}}],
+            'ports': [{'protocol': 'TCP', 'port': 3306}],
+        })
+        self.assertEqual(len(self.one('NetworkPolicy', 'ha-core-preflight')['spec']['egress']), 2)
+
+    def test_recorder_guard_cannot_open_a_subnet_or_invalid_port(self):
+        for cidr, port in [('192.0.2.0/24', 3306), ('::1/128', 3306), ('192.0.2.7/32', True),
+                           ('192.0.2.7/32', 0), ('192.0.2.7/32', 65536)]:
+            self.config['data']['settings.json'] = json.dumps({'recorder_budget': {
+                'enabled': True, 'database_ipv4_cidr': cidr, 'database_port': port}})
+            with self.subTest(cidr=cidr, port=port), self.assertRaises(ValueError):
+                INSTALL.render(self.args, self.cluster, self.config)
+
     def test_only_named_statefulset_and_backup_cronjob_can_be_patched(self):
         role = self.one('Role')
         writes = [rule for rule in role['rules'] if {'patch', 'update'} & set(rule['verbs'])]
         self.assertEqual({tuple(rule['resources']) for rule in writes}, {('statefulsets',), ('cronjobs',), ('secrets',)})
         statefulset = next(rule for rule in writes if rule['resources'] == ['statefulsets'])
-        self.assertEqual(statefulset['resourceNames'], ['custom-ha'])
+        self.assertEqual(statefulset['resourceNames'], ['home-assistant'])
         self.assertFalse(any('pods/exec' in rule['resources'] for rule in role['rules']))
         self.assertFalse(any(rule['resources'] == ['pods'] and 'delete' in rule['verbs'] for rule in role['rules']))
 

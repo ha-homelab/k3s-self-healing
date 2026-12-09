@@ -28,7 +28,7 @@ as evidence, not permission to extract outside the restore directory.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import gzip
 import hashlib
@@ -45,10 +45,17 @@ import tempfile
 import time
 from typing import BinaryIO, Iterator
 
+from .local_capture import (
+    local_raw_capture, local_sqlite_mirror, validate_local_capture,
+    validate_sqlite_validation_mirror,
+)
+from .restore import RestoreError, _relative
+
 
 SQLITE_HEADER = b"SQLite format 3\x00"
 COPY_CHUNK = 1024 * 1024
 MEMORY_FILE_LIMIT = 8 * 1024 * 1024
+STAGED_MEMORY_FILE_LIMIT = 64 * 1024 * 1024
 FILE_COPY_ATTEMPTS = 3
 COMPONENT_ATTEMPTS = 3
 SQLITE_BUSY_WAIT_SECONDS = 5.0
@@ -73,8 +80,12 @@ class _SQLiteBusyTimeout(sqlite3.OperationalError):
 class _MemoryFile(io.BytesIO):
     """Bound staging memory even if a file grows after its initial stat."""
 
+    def __init__(self, limit: int = MEMORY_FILE_LIMIT):
+        super().__init__()
+        self.limit = limit
+
     def write(self, value: bytes) -> int:
-        if self.tell() + len(value) > MEMORY_FILE_LIMIT:
+        if self.tell() + len(value) > self.limit:
             raise SourceChangedError("Source file grew beyond the memory staging limit")
         return super().write(value)
 
@@ -82,6 +93,28 @@ class _MemoryFile(io.BytesIO):
 def _check_deadline(deadline: float) -> None:
     if time.monotonic() >= deadline:
         raise TimeoutError("Component archive exceeded its time limit")
+
+
+def validate_staged_capture(value: bool) -> bool:
+    if type(value) is not bool:
+        raise ValueError("staged_capture must be a boolean")
+    return value
+
+
+def validate_wal_snapshot(value):
+    if value is None:
+        return None
+    if (type(value) is not dict or set(value) != {"minimum_free_bytes"}
+            or type(value["minimum_free_bytes"]) is not int
+            or not 1 <= value["minimum_free_bytes"] <= 2 ** 63 - 1):
+        raise ValueError("wal_snapshot requires a positive integer minimum_free_bytes")
+    return dict(value)
+
+
+def _check_wal_space(source_parent_fd: int, minimum_free_bytes: int) -> None:
+    space = os.fstatvfs(source_parent_fd)
+    if space.f_bavail * space.f_frsize < minimum_free_bytes:
+        raise OSError("WAL snapshot source filesystem is below its free-space floor")
 
 
 def _normalize_excludes(excludes: list[str] | None) -> tuple[str, ...]:
@@ -210,6 +243,10 @@ def _entries(
             if _is_sqlite_sidecar(directory_fd, name):
                 continue
             try:
+                _relative(relative)
+            except RestoreError as error:
+                raise ArchiveError("Source contains an unsupported archive member path") from error
+            try:
                 metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             except FileNotFoundError:
                 # Atomic image publishers unlink temporary names between scan
@@ -262,6 +299,27 @@ def _tree_signatures(
     return signatures
 
 
+def _staged_entries(entries: list[tuple[str, os.stat_result]]) -> list[tuple[str, os.stat_result]]:
+    """Read recently changed regular-file families late, always base before sidecar."""
+    regular = {name: value for name, value in entries if stat.S_ISREG(value.st_mode)}
+    families: dict[str, list[tuple[str, os.stat_result]]] = {}
+    for name, value in regular.items():
+        base = name
+        while True:
+            parent = next((base[:-len(suffix)] for suffix in ("-wal", "-shm", "-journal")
+                           if base.endswith(suffix) and base[:-len(suffix)] in regular), None)
+            if parent is None:
+                break
+            base = parent
+        families.setdefault(base, []).append((name, value))
+    ordered = [entry for entry in entries if not stat.S_ISREG(entry[1].st_mode)]
+    for base in sorted(families, key=lambda name: (
+            max(value.st_mtime_ns for _, value in families[name]), name)):
+        # Prefixes sort before their suffixes, including transitive sidecar names.
+        ordered.extend(sorted(families[base], key=lambda entry: entry[0]))
+    return ordered
+
+
 def _copy_stream(source: BinaryIO, target: BinaryIO, deadline: float) -> int:
     length = 0
     while True:
@@ -274,7 +332,8 @@ def _copy_stream(source: BinaryIO, target: BinaryIO, deadline: float) -> int:
 
 
 def _copy_regular(
-    root_fd: int, relative: str, target: Path, deadline: float
+    root_fd: int, relative: str, target: Path, deadline: float,
+    *, memory_limit: int = MEMORY_FILE_LIMIT,
 ) -> tuple[os.stat_result, bool, io.BytesIO | None]:
     """Stage stable small files in bounded RAM; databases and large files use NAS."""
     last_error: Exception | None = None
@@ -295,8 +354,8 @@ def _copy_regular(
                     if header == SQLITE_HEADER:
                         return before, True, None
                     source.seek(0)
-                    if before.st_size <= MEMORY_FILE_LIMIT:
-                        memory = _MemoryFile()
+                    if before.st_size <= memory_limit:
+                        memory = _MemoryFile(memory_limit)
                         copied = _copy_stream(source, memory, deadline)
                     else:
                         target.touch(mode=0o600, exist_ok=True)
@@ -384,9 +443,15 @@ def _snapshot_quiescent_sqlite(
 
 
 def _snapshot_sqlite_online(
-    source_root: Path, relative: str, target: Path, deadline: float
-) -> None:
+    source_root: Path, relative: str, target: Path, deadline: float,
+    *, wal_snapshot: dict | None = None, source_parent_fd: int | None = None,
+    validation_mirror=None,
+) -> bool:
     """Read the actual source pathname so SQLite incorporates every committed WAL page."""
+    wal_snapshot = validate_wal_snapshot(wal_snapshot)
+    if wal_snapshot is not None:
+        if source_parent_fd is None or not stat.S_ISDIR(os.fstat(source_parent_fd).st_mode):
+            raise ValueError("WAL snapshot requires a held source-directory descriptor")
     source_uri = (source_root / relative).as_uri() + "?mode=ro"
     source = sqlite3.connect(source_uri, uri=True, timeout=0.1)
     try:
@@ -398,10 +463,13 @@ def _snapshot_sqlite_online(
             )
 
             busy_since = None
+            pinned = False
 
             def progress(status: int, _remaining: int, _total: int) -> None:
                 nonlocal busy_since
                 _check_deadline(deadline)
+                if pinned:
+                    _check_wal_space(source_parent_fd, wal_snapshot["minimum_free_bytes"])
                 if status & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                     now = time.monotonic()
                     if busy_since is None:
@@ -412,16 +480,142 @@ def _snapshot_sqlite_online(
                     # Healthy large backups retain the full component deadline.
                     busy_since = None
 
-            source.backup(output, pages=128, progress=progress, sleep=0.05)
+            began = False
+            try:
+                if wal_snapshot is not None and source.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+                    _check_deadline(deadline)
+                    _check_wal_space(source_parent_fd, wal_snapshot["minimum_free_bytes"])
+                    source.execute("BEGIN")
+                    began = True
+                    # BEGIN alone is deferred. Reading the schema pins a real
+                    # snapshot without depending on application tables.
+                    source.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchall()
+                    pinned = source.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                    if not pinned:
+                        # A journal-mode change raced the initial query. Do not
+                        # retain a rollback-journal read lock during the copy.
+                        source.rollback()
+                        began = False
+                source.backup(output, pages=128, progress=progress, sleep=0.05)
+            finally:
+                if began:
+                    # Release the WAL checkpoint horizon before any NAS checks.
+                    source.rollback()
             _check_deadline(deadline)
-            result = output.execute("PRAGMA quick_check").fetchall()
-            if result != [("ok",)]:
-                raise ArchiveError(f"SQLite integrity check failed: {relative}")
-            output.execute("PRAGMA journal_mode=DELETE")
+            if validation_mirror is None:
+                result = output.execute("PRAGMA quick_check").fetchall()
+                if result != [("ok",)]:
+                    raise ArchiveError(f"SQLite integrity check failed: {relative}")
+                output.execute("PRAGMA journal_mode=DELETE")
+            else:
+                try:
+                    if output.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                        raise ArchiveError(f"Cannot make SQLite snapshot standalone: {relative}")
+                except sqlite3.Error as error:
+                    # Private-output errors must never select a source fallback.
+                    raise ArchiveError(f"Cannot normalize SQLite snapshot: {relative}") from error
         finally:
-            output.close()
+            try:
+                output.close()
+            except sqlite3.Error as error:
+                if validation_mirror is not None:
+                    raise ArchiveError(f"Cannot close SQLite snapshot: {relative}") from error
+                raise
     finally:
         source.close()
+    if validation_mirror is not None:
+        try:
+            validation_mirror.capture(target, relative)
+        except sqlite3.Error as error:
+            raise ArchiveError(f"SQLite mirror validation failed: {relative}") from error
+    return pinned
+
+
+class _DigestReader:
+    def __init__(self, handle, deadline):
+        self.handle, self.deadline = handle, deadline
+        self.digest = hashlib.sha256()
+
+    def read(self, size=-1):
+        _check_deadline(self.deadline)
+        data = self.handle.read(size)
+        self.digest.update(data)
+        return data
+
+
+class _SQLiteMirror:
+    """Hold one validated local payload until those exact bytes enter the tar."""
+
+    def __init__(self, local_file, deadline):
+        self.file, self.deadline = local_file, deadline
+        self.signature = None
+        self.digest = None
+
+    def capture(self, target, relative):
+        _require_standalone_sqlite(target, relative)
+        descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ArchiveError('SQLite snapshot is not a regular file')
+            reader = _DigestReader(source, self.deadline)
+            with self.file.writer() as output:
+                copied = _copy_stream(reader, output, self.deadline)
+            if (copied != before.st_size or _signature(before) != _signature(os.fstat(source.fileno()))
+                    or _signature(before) != _signature(target.stat(follow_symlinks=False))):
+                raise ArchiveError('SQLite snapshot changed during mirror copy')
+            self.digest = reader.digest.hexdigest()
+        # The bounded writer is closed before SQLite opens the private mirror.
+        with self.file.open('rb') as handle:
+            before = os.fstat(handle.fileno())
+            header = handle.read(20)
+            if header[:16] != SQLITE_HEADER or header[18:20] != b'\x01\x01':
+                # A read-only WAL connection can still create WAL/SHM files.
+                # Only open the normalized rollback-format private mirror.
+                raise ArchiveError(f'SQLite mirror is not standalone: {relative}')
+            connection = sqlite3.connect(self.file.path.as_uri() + '?mode=ro', uri=True)
+            try:
+                connection.set_progress_handler(lambda: 1 if time.monotonic() >= self.deadline else 0, 1000)
+                if connection.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                    raise ArchiveError(f'SQLite mirror integrity check failed: {relative}')
+            finally:
+                connection.close()
+            _check_deadline(self.deadline)
+            _require_standalone_sqlite(self.file.path, relative)
+            if _signature(before) != _signature(os.fstat(handle.fileno())):
+                raise ArchiveError('SQLite mirror changed during validation')
+            with self.file.open('rb') as current:
+                if _signature(before) != _signature(os.fstat(current.fileno())):
+                    raise ArchiveError('SQLite mirror was replaced during validation')
+            self.signature = _signature(before)
+
+    def addfile(self, archive, info):
+        with self.file.open('rb') as payload:
+            before = os.fstat(payload.fileno())
+            if self.signature != _signature(before):
+                raise ArchiveError('Validated SQLite mirror changed before archiving')
+            info.size = before.st_size
+            reader = _DigestReader(payload, self.deadline)
+            archive.addfile(info, reader)
+            if (reader.digest.hexdigest() != self.digest
+                    or self.signature != _signature(os.fstat(payload.fileno()))):
+                raise ArchiveError('Validated SQLite mirror changed during archiving')
+            with self.file.open('rb') as current:
+                if self.signature != _signature(os.fstat(current.fileno())):
+                    raise ArchiveError('Validated SQLite mirror was replaced during archiving')
+        _check_deadline(self.deadline)
+        self.file.unlink()
+        self.signature = self.digest = None
+
+
+def _require_standalone_sqlite(target, relative):
+    for suffix in ('-wal', '-shm', '-journal'):
+        try:
+            value = Path(str(target) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(value.st_mode) or value.st_size:
+            raise ArchiveError(f'SQLite snapshot has an unexpected sidecar: {relative}')
 
 
 def _stable_wal_signature(root_fd: int, relative: str) -> tuple:
@@ -565,6 +759,7 @@ def _snapshot_sqlite(
     original: os.stat_result,
     target: Path,
     deadline: float,
+    *, wal_snapshot: dict | None = None, validation_mirror=None,
 ) -> tuple[str, tuple | None]:
     """Use the source's real pathname so SQLite can read its live WAL correctly."""
     _check_deadline(deadline)
@@ -582,7 +777,15 @@ def _snapshot_sqlite(
     fallback_guard = None
     method = "online"
     try:
-        _snapshot_sqlite_online(source_root, relative, target, deadline)
+        if wal_snapshot is None:
+            _snapshot_sqlite_online(source_root, relative, target, deadline,
+                                    **({'validation_mirror': validation_mirror} if validation_mirror else {}))
+        else:
+            with _parent_fd(root_fd, relative) as (parent, _name):
+                if _snapshot_sqlite_online(source_root, relative, target, deadline,
+                                          wal_snapshot=wal_snapshot, source_parent_fd=parent,
+                                          **({'validation_mirror': validation_mirror} if validation_mirror else {})):
+                    method = "pinned_wal"
     except sqlite3.OperationalError as error:
         error.add_note(f"SQLite snapshot source: {relative}")
         # A read-only mount cannot initialize absent sidecars for an inactive
@@ -620,12 +823,25 @@ def _tar_info(relative: str, metadata: os.stat_result) -> tarfile.TarInfo:
     return info
 
 
+def _compress_tar(source: Path, destination: Path, deadline: float) -> None:
+    """Compress a closed, validated capture without reading the live source."""
+    _check_deadline(deadline)
+    with source.open("rb") as captured, gzip.open(destination, "wb") as compressed:
+        _copy_stream(captured, compressed, deadline)
+    _check_deadline(deadline)
+
+
 def _create_archive_attempt(
     source: Path,
     destination: Path,
     exclusions: tuple[str, ...],
     deadline: float,
     generated_image_caches: tuple[str, ...] = (),
+    *,
+    staged_capture: bool = False,
+    local_capture: dict | None = None,
+    wal_snapshot: dict | None = None,
+    sqlite_validation_mirror: dict | None = None,
 ) -> dict:
     parent = destination.parent
     metadata: dict = {
@@ -642,21 +858,36 @@ def _create_archive_attempt(
     }
     root_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        capture_started = time.monotonic() if staged_capture else 0.0
         root_metadata = os.fstat(root_fd)
         entries = _entries(root_fd, exclusions, deadline, generated_image_caches)
-        with tempfile.TemporaryDirectory(prefix=".ha-dr-archive-", dir=parent) as scratch:
+        with ExitStack() as resources:
+            local = resources.enter_context(local_raw_capture(local_capture, source, destination,
+                                                               lambda: _check_deadline(deadline))) if local_capture else None
+            mirror = _SQLiteMirror(resources.enter_context(local_sqlite_mirror(
+                sqlite_validation_mirror, source, destination, lambda: _check_deadline(deadline))),
+                deadline) if sqlite_validation_mirror else None
+            scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix=".ha-dr-archive-", dir=parent))
             temporary = Path(scratch)
             draft = temporary / "archive.tar.gz"
             draft.touch(mode=0o600)
+            captured = local if local is not None else temporary / "archive.tar" if staged_capture else draft
+            if staged_capture and local is None:
+                captured.touch(mode=0o600)
             staged = temporary / "file"
             skipped_sidecars: set[str] = set()
             quiescent_guards: dict[str, tuple] = {}
+            captured_regular: dict[str, os.stat_result] = {}
             names = ["."]
-            with tarfile.open(draft, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+            copy_options = {"memory_limit": STAGED_MEMORY_FILE_LIMIT} if staged_capture else {}
+            raw_writer = resources.enter_context(local.writer()) if local is not None else None
+            with tarfile.open(None if local is not None else captured,
+                              "w" if staged_capture else "w:gz", fileobj=raw_writer,
+                              format=tarfile.PAX_FORMAT) as archive:
                 root_info = _tar_info(".", root_metadata)
                 root_info.type = tarfile.DIRTYPE
                 archive.addfile(root_info)
-                for relative, initial in entries:
+                for relative, initial in _staged_entries(entries) if staged_capture else entries:
                     _check_deadline(deadline)
                     if relative in skipped_sidecars:
                         continue
@@ -676,9 +907,14 @@ def _create_archive_attempt(
                         archive.addfile(info)
                         metadata["symlinks"].append({"path": relative, "target": target})
                     elif stat.S_ISREG(initial.st_mode):
-                        original, is_sqlite, memory = _copy_regular(root_fd, relative, staged, deadline)
+                        original, is_sqlite, memory = _copy_regular(root_fd, relative, staged, deadline,
+                                                                   **copy_options)
                         if is_sqlite:
-                            method, guard = _snapshot_sqlite(source, root_fd, relative, original, staged, deadline)
+                            method, guard = _snapshot_sqlite(source, root_fd, relative, original, staged, deadline,
+                                **({"wal_snapshot": wal_snapshot} if wal_snapshot is not None else {}),
+                                **({'validation_mirror': mirror} if mirror is not None else {}))
+                            if method == "pinned_wal":
+                                metadata.setdefault("sqlite_pinned_wal_snapshots", []).append(relative)
                             if method == "stable_wal":
                                 metadata["sqlite_stable_wal_copies"].append(relative)
                             if guard is not None:
@@ -689,7 +925,11 @@ def _create_archive_attempt(
                                 relative + suffix for suffix in ("-wal", "-shm", "-journal")
                             )
                         info = _tar_info(relative, original)
-                        if memory is not None:
+                        if is_sqlite and mirror is not None and mirror.signature is not None:
+                            mirror.addfile(archive, info)
+                            staged.unlink()
+                            metadata.setdefault('sqlite_validation_mirrors', []).append(relative)
+                        elif memory is not None:
                             info.size = original.st_size
                             with memory:
                                 archive.addfile(info, memory)
@@ -698,20 +938,35 @@ def _create_archive_attempt(
                             with staged.open("rb") as payload:
                                 archive.addfile(info, payload)
                             staged.unlink()
+                        if not is_sqlite:
+                            captured_regular[relative] = original
                         metadata["files"] += 1
                         metadata["uncompressed_bytes"] += info.size
                     else:
                         raise ArchiveError(f"Unsupported special source file: {relative}")
                     names.append(relative)
 
+            if raw_writer is not None:
+                raw_writer.close()
+                local.check_identity()
+            _check_deadline(deadline)
             current_entries = _entries(root_fd, exclusions, deadline, generated_image_caches)
             for relative, guard in quiescent_guards.items():
                 _require_quiescent_sqlite(root_fd, relative, guard)
             sqlite_paths = set(metadata["sqlite_databases"])
-            before = _tree_signatures([(".", root_metadata), *entries], sqlite_paths)
+            expected_entries = [(name, captured_regular.get(name, value)) for name, value in entries]
+            before = _tree_signatures([(".", root_metadata), *expected_entries], sqlite_paths)
             after = _tree_signatures([(".", os.fstat(root_fd)), *current_entries], sqlite_paths)
             if before != after:
                 raise SourceChangedError("Source tree changed during component capture: " + _tree_change_details(before, after))
+
+            if staged_capture:
+                capture_finished = time.monotonic()
+                _compress_tar(captured, draft, deadline)
+                metadata.update(staged_capture=True,
+                                capture_seconds=capture_finished - capture_started,
+                                compression_seconds=time.monotonic() - capture_finished)
+                captured.unlink()
 
             # Read through the gzip trailer (tar EOF alone does not check its CRC).
             with gzip.open(draft, "rb") as compressed:
@@ -742,21 +997,39 @@ def create_archive(
     excludes: list[str] | None = None,
     timeout_seconds: float = 120,
     generated_image_caches: list[str] | None = None,
+    *,
+    staged_capture: bool = False,
+    local_capture: dict | None = None,
+    wal_snapshot: dict | None = None,
+    sqlite_validation_mirror: dict | None = None,
 ) -> dict:
     """Atomically publish a gzip tar and return its checksum and capture metadata.
 
     Destination must not already exist or be inside source. Scratch files live
-    only in destination.parent (the NAS workspace). Publication uses a hard link
+    in destination.parent (the NAS workspace), except an explicitly configured
+    local raw tar or SQLite validation mirror. Publication uses a hard link
     on that same filesystem, so concurrent writers cannot replace an existing
     completed archive. Special files (devices, sockets, FIFOs) fail closed.
 
-    Ordinary source files and tree membership must be unchanged between the
-    initial inventory and final check. A changed tree retries the whole component
+    Ordinary source files must match their successful copy at the final check;
+    membership and directory/symlink/SQLite identities retain their initial
+    inventory guards. This observes coexisting ordinary payloads at the end of
+    copying, not an atomic filesystem or cross-database transaction. A changed
+    tree retries the whole component
     up to three times under ONE shared deadline, then raises SourceChangedError.
-    Ordinary files at most 8 MiB are staged in bounded memory to avoid a separate
-    NAS write/read/unlink cycle; SQLite and larger files always use NAS scratch.
+    Ordinary files at most 8 MiB (64 MiB with staged capture) are staged in bounded
+    memory to avoid a separate NAS write/read/unlink cycle. Only one payload is
+    retained at a time; SQLite backup and larger files use NAS scratch. An
+    opt-in SQLite validation mirror checks the closed standalone snapshot on
+    bounded local disk and supplies those exact validated bytes to the tar.
+    Opt-in staged capture writes an uncompressed tar on private scratch,
+    checks the source, then compresses only those captured bytes. The single
+    deadline still covers all phases. This requires space for both tar and gzip.
     Online SQLite snapshots exclude changing database content and sidecars from
     that comparison, while still detecting database replacement/removal.
+    Opt-in wal_snapshot pins a read transaction only for confirmed WAL databases,
+    monitors their source filesystem's free space, and releases the reader before
+    destination validation. The default SQLite backup behavior is unchanged.
     Inactive databases copied after a read-only WAL open failure retain strict
     file/parent signatures and absent-sidecar checks through the final inventory.
     Busy WAL databases use guarded physical copies with streaming second-pass
@@ -764,6 +1037,11 @@ def create_archive(
     The '.' directory member records the source root's ownership, mode and mtime;
     the returned directories count includes that root.
     """
+    validate_staged_capture(staged_capture)
+    local_capture = validate_local_capture(local_capture, staged_capture=staged_capture)
+    sqlite_validation_mirror = validate_sqlite_validation_mirror(sqlite_validation_mirror,
+                                                                local_capture=local_capture)
+    wal_snapshot = validate_wal_snapshot(wal_snapshot)
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     deadline = time.monotonic() + timeout_seconds
@@ -786,7 +1064,10 @@ def create_archive(
     for attempt in range(1, COMPONENT_ATTEMPTS + 1):
         _check_deadline(deadline)
         try:
-            metadata = _create_archive_attempt(source, destination, exclusions, deadline, groups)
+            metadata = _create_archive_attempt(source, destination, exclusions, deadline, groups,
+                                               staged_capture=staged_capture, local_capture=local_capture,
+                                               wal_snapshot=wal_snapshot,
+                                               sqlite_validation_mirror=sqlite_validation_mirror)
             metadata["attempts"] = attempt
             return metadata
         except (SourceChangedError, FileNotFoundError) as error:

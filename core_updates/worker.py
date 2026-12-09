@@ -7,13 +7,15 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import time
 from urllib.request import urlopen
 
 import yaml
 
 from model import IMAGE, utc
-from runtime import BackupCapacityError, command, terminal_job_state
+from runtime import BackupCapacityError, backup_mode, command, terminal_job_state
 
 
 def image_tag(image):
@@ -63,6 +65,7 @@ class Source:
     def __init__(self, settings):
         self.settings = settings
         self.path = Path("/state/repository")
+        self.approval_path = Path("/state/approvals")
         self.env = dict(os.environ, GIT_TERMINAL_PROMPT="0",
             GIT_SSH_COMMAND="ssh -i /credentials/ssh-privatekey -o IdentitiesOnly=yes -o UserKnownHostsFile=/credentials/known_hosts -o StrictHostKeyChecking=yes",
             GIT_AUTHOR_NAME="Home Assistant updater", GIT_COMMITTER_NAME="Home Assistant updater",
@@ -72,7 +75,7 @@ class Source:
     def git(self, *args):
         return command(["git", *args], cwd=self.path, env=self.env).strip()
 
-    def prepare(self):
+    def ensure_repository(self):
         remote = self.settings["repository"]
         # The administrator explicitly selects a deployment repository. Never
         # accept option-like paths, local transports, or an example destination.
@@ -84,9 +87,28 @@ class Source:
             command(["git", "clone", "--no-tags", remote, str(self.path)], env=self.env)
         if self.git("remote", "get-url", "origin") != remote or self.git("status", "--porcelain"):
             raise RuntimeError("Deployment checkout is not clean or has an unexpected origin")
+
+    def prepare(self):
+        self.ensure_repository()
         self.git("fetch", "--no-tags", "origin", "main")
         self.git("checkout", "-B", "approved-runtime", "origin/main")
         return self.git("rev-parse", "HEAD")
+
+    def proposal(self, image):
+        from proposals import read_proposal
+        self.ensure_repository()
+        return read_proposal(self, image)
+
+    def request_merge(self, approval, request_tag):
+        proposal = self.proposal(approval['image'])
+        if proposal['proposal_sha'] != approval.get('proposal_sha'):
+            raise RuntimeError('The proposed source changed after approval')
+        self._record_approval(approval)
+        self.git('push', 'origin', proposal['proposal_sha'] + ':refs/tags/' + request_tag)
+
+    def wait_merge(self, approval, timeout=900):
+        from proposals import wait_merge
+        return wait_merge(self, approval, timeout)
 
     def pin(self, image, approval):
         """Create a local source commit; the caller must journal intent before push."""
@@ -107,15 +129,48 @@ class Source:
         backup = pin_backup_manifest(backup_path.read_text(), image)
         if not re.fullmatch(r"[a-f0-9]{32}", approval["candidate_id"]):
             raise ValueError("Invalid approval identifier")
+        self._record_approval(approval)
         path.write_text(values)
         backup_path.write_text(backup)
-        ledger = self.path / "core_updates/approvals" / (approval["candidate_id"] + ".json")
-        ledger.parent.mkdir(parents=True, exist_ok=True)
-        ledger.write_text(json.dumps({k: approval[k] for k in (
-            "candidate_id", "target_version", "image", "base_image", "approved_at", "backup_id")}, indent=2) + "\n")
-        self.git("add", "helm/values-pajikos.yaml", "native_backup/cronjob.yaml", str(ledger.relative_to(self.path)))
+        self.git("add", "helm/values-pajikos.yaml", "native_backup/cronjob.yaml")
         self.git("commit", "-m", "Approve Home Assistant " + approval["target_version"])
         return self.git("rev-parse", "HEAD")
+
+    def _record_approval(self, approval):
+        """Persist an immutable private receipt before any source-file mutation."""
+        payload = (json.dumps({k: approval[k] for k in (
+            "candidate_id", "target_version", "image", "base_image", "approved_at", "backup_id")}, indent=2) + "\n").encode()
+        directory = self.approval_path
+        if directory.resolve().is_relative_to(self.path.resolve()):
+            raise RuntimeError("Approval receipts must stay outside the source checkout")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        temporary = ".receipt-" + secrets.token_hex(16)
+        created = False
+        try:
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                raise RuntimeError("Approval receipt directory must be private and owned by the updater")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=descriptor)
+            created = True
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Linking publishes the complete receipt without replacing an old one.
+            os.link(temporary, approval["candidate_id"] + ".json",
+                    src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
+            os.fsync(descriptor)
+        finally:
+            if created:
+                os.unlink(temporary, dir_fd=descriptor)
+            os.close(descriptor)
 
     def push(self, commit):
         if self.git("rev-parse", "HEAD") != commit:
@@ -152,7 +207,22 @@ def helm_env(rt):
                 HELM_CONFIG_HOME="/state/helm/config", HELM_DATA_HOME="/state/helm/data")
 
 
-def run(store, rt, settings):
+def validate_merge_resume(approval, mode):
+    """Only continue a timed-out merge; never repeat deployment or an unknown backup."""
+    if (mode != 'scheduled' or approval.get('backup_mode') != 'scheduled'
+            or approval.get('source_push_attempted') is not True
+            or approval.get('source_push_status') != 'pending'
+            or approval.get('helm_upgrade_attempted') is not None
+            or approval.get('backup_create_attempted') is not False
+            or approval.get('backup_schedule_restored') is not True
+            or approval.get('preflight_job') != 'ha-core-preflight-' + approval.get('candidate_id', '')[:12]
+            or not approval.get('approved_at')
+            or not approval.get('proposal_sha')
+            or not (approval.get('last_error', '') or approval.get('merge_wait_error', '')).startswith('Core PR merge was not confirmed')):
+        raise RuntimeError('This attempt cannot resume a confirmed merge')
+
+
+def run(store, rt, settings, resume_merged=False):
     approval = store.read()
     identity = approval["candidate_id"][:12]
     source = Source(settings)
@@ -163,23 +233,33 @@ def run(store, rt, settings):
     backup_create_attempted = False
     backup_terminal = False
     backup_job_uid = None
-    source_push_attempted = False
+    source_push_attempted = bool(resume_merged)
     helm_started = False
     backup_image_verified = False
     outcome = {"stage": "failed", "last_error": "Update did not complete"}
     try:
+        mode = backup_mode(settings)
+        if resume_merged:
+            validate_merge_resume(approval, mode)
+        store.update(backup_mode=mode)
         image_tag(approval["image"])
         rt.wait_update_visible(approval["candidate_id"])
         if rt.healthy(approval["installed_version"]) != approval["installed_version"] or rt.image() != approval["base_image"]:
             raise RuntimeError("Running deployment changed after this update was offered")
         rt.maintenance_idle()
         source.prepare()
+        if settings.get('proposal_workflow'):
+            proposal = source.proposal(approval['image'])
+            if proposal['proposal_sha'] != approval.get('proposal_sha'):
+                raise RuntimeError('The Core proposal changed after approval')
         chart = chart_file(settings)
         env = helm_env(rt)
         history = json.loads(command(["/tools/helm", "history", "home-assistant", "-n", rt.namespace, "-o", "json"], env=env))
         if not history or history[-1]["status"] != "deployed" or history[-1]["chart"] != "home-assistant-" + settings["chart_version"]:
             raise RuntimeError("Helm release is busy or the chart changed")
         old_revision = str(history[-1]["revision"])
+        if resume_merged and old_revision != str(approval.get('previous_helm_revision')):
+            raise RuntimeError('Helm revision changed after preflight')
 
         cron = rt.get("cronjobs", "ha-recorder-native-backup")
         old_cron = cron["spec"].get("suspend", False)
@@ -187,66 +267,97 @@ def run(store, rt, settings):
             raise RuntimeError("Unexpected backup schedule suspension value")
         # Journal the original schedule and exact job name BEFORE changing the
         # CronJob. A crash must never lose the information required to recover.
-        store.update(stage="backup", backup_schedule_was_suspended=old_cron,
+        store.update(stage="preparing" if mode == "scheduled" else "backup", backup_schedule_was_suspended=old_cron,
                      backup_job=backup_job, backup_create_attempted=False,
                      backup_schedule_restored=False, previous_helm_revision=old_revision)
         schedule_suspend_attempted = True
         rt.request(rt.path("cronjobs", "ha-recorder-native-backup"), "PATCH",
                    {"spec": {"suspend": True}, "metadata": {"resourceVersion": cron["metadata"]["resourceVersion"]}})
         rt.maintenance_idle()
-        backup_spec = rt.backup_spec(approval["candidate_id"])
-        backup_start = datetime.now(timezone.utc)
-        store.update(backup_create_attempted=True, backup_started_at=backup_start.isoformat())
-        backup_create_attempted = True
-        created = rt.job(backup_job, backup_spec)
-        backup_job_uid = created["metadata"]["uid"]
-        store.update(backup_job_uid=backup_job_uid)
-        try:
-            finished = rt.wait_job(backup_job, 7500)
-        except Exception:
-            diagnostic = rt.backup_failure(backup_job, backup_job_uid, approval["candidate_id"], backup_start)
-            if diagnostic:
-                raise BackupCapacityError(diagnostic) from None
-            raise
-        if finished.get("metadata", {}).get("uid") != backup_job_uid or terminal_job_state(finished) != "complete":
-            raise RuntimeError("Backup completion is not confirmed")
-        backup_terminal = True
-        store.update(backup_job_terminal="complete")
-        receipt = json.loads(Path("/ha-config/backups/recorder-native-receipt.json").read_text())
-        if receipt.get("update_run_id") != approval["candidate_id"]:
-            raise RuntimeError("Native backup receipt belongs to a different update run")
-        date = datetime.fromisoformat(receipt["date"].replace("Z", "+00:00"))
-        if not receipt.get("backup_id") or date.tzinfo is None or date < backup_start:
-            raise RuntimeError("A fresh exact native backup receipt was not found")
-        if not receipt.get("agents"):
-            raise RuntimeError("No confirmed backup destination")
-        approval = store.update(backup_id=receipt["backup_id"])
+        if mode != "scheduled" and not resume_merged:
+            backup_spec = rt.backup_spec(approval["candidate_id"])
+            backup_start = datetime.now(timezone.utc)
+            store.update(backup_create_attempted=True, backup_started_at=backup_start.isoformat())
+            backup_create_attempted = True
+            created = rt.job(backup_job, backup_spec)
+            backup_job_uid = created["metadata"]["uid"]
+            store.update(backup_job_uid=backup_job_uid)
+            try:
+                finished = rt.wait_job(backup_job, 7500)
+            except Exception:
+                diagnostic = rt.backup_failure(backup_job, backup_job_uid, approval["candidate_id"], backup_start)
+                if diagnostic:
+                    raise BackupCapacityError(diagnostic) from None
+                raise
+            if finished.get("metadata", {}).get("uid") != backup_job_uid or terminal_job_state(finished) != "complete":
+                raise RuntimeError("Backup completion is not confirmed")
+            backup_terminal = True
+            store.update(backup_job_terminal="complete")
+            receipt = json.loads(Path("/ha-config/backups/recorder-native-receipt.json").read_text())
+            if receipt.get("backup_mode", "full") != mode:
+                raise RuntimeError("Native backup receipt does not match the selected backup policy")
+            if mode == "configuration" and (receipt.get("recorder_history_included") is not False
+                    or receipt.get("recorder") is not None or receipt.get("update_job_uid") != backup_job_uid):
+                raise RuntimeError("Configuration-only backup receipt is incomplete or belongs to another Job")
+            if receipt.get("update_run_id") != approval["candidate_id"]:
+                raise RuntimeError("Native backup receipt belongs to a different update run")
+            date = datetime.fromisoformat(receipt["date"].replace("Z", "+00:00"))
+            if not receipt.get("backup_id") or date.tzinfo is None or date < backup_start:
+                raise RuntimeError("A fresh exact native backup receipt was not found")
+            if not receipt.get("agents"):
+                raise RuntimeError("No confirmed backup destination")
+            approval = store.update(backup_id=receipt["backup_id"])
 
-        # A native export can take tens of minutes. Validate the target against
-        # a NEW configuration copy after that backup, not an earlier snapshot.
-        rt.maintenance_idle()
-        rt.healthy(approval["installed_version"])
-        if rt.image() != approval["base_image"]:
-            raise RuntimeError("Deployment changed while backup was running")
-        store.update(stage="preflight", preflight_job=preflight_job)
-        rt.preflight(preflight_job, approval["image"])
-        rt.maintenance_idle()
-        rt.healthy(approval["installed_version"])
-        if rt.image() != approval["base_image"]:
-            raise RuntimeError("Deployment changed during target preflight")
+        if resume_merged:
+            finished = rt.get('jobs', approval['preflight_job'])
+            completed = datetime.fromisoformat(finished.get('status', {}).get('completionTime', '').replace('Z', '+00:00'))
+            approved = datetime.fromisoformat(approval['approved_at'])
+            if (finished.get('spec', {}).get('template', {}).get('spec', {}).get('containers', [{}])[0].get('image') != approval['image']
+                    or terminal_job_state(finished) != 'complete' or completed.tzinfo is None
+                    or completed < approved or not 0 <= (datetime.now(timezone.utc) - completed).total_seconds() <= 3600):
+                raise RuntimeError('A recent completed exact preflight is required')
+            source_commit = source.wait_merge(approval, timeout=30)
+            source_push_attempted = True
+            store.update(source_commit=source_commit, source_push_status='confirmed')
+            rt.maintenance_idle()
+            rt.healthy(approval['installed_version'])
+            if rt.image() != approval['base_image']:
+                raise RuntimeError('Deployment changed after preflight')
+        else:
+            # A native export can take tens of minutes. Validate the target against
+            # a NEW configuration copy after that backup, not an earlier snapshot.
+            rt.maintenance_idle()
+            rt.healthy(approval["installed_version"])
+            if rt.image() != approval["base_image"]:
+                raise RuntimeError("Deployment changed while backup was running")
+            store.update(stage="preflight", preflight_job=preflight_job)
+            rt.preflight(preflight_job, approval["image"])
+            rt.maintenance_idle()
+            rt.healthy(approval["installed_version"])
+            if rt.image() != approval["base_image"]:
+                raise RuntimeError("Deployment changed during target preflight")
 
-        # Refresh immediately before committing; never override another writer.
-        source_base = source.prepare()
-        store.update(source_mutation_intent={"base_commit": source_base,
-                     "image": approval["image"], "candidate_id": approval["candidate_id"]})
-        source_commit = source.pin(approval["image"], approval)
-        # A push may succeed remotely and then time out locally. Persist its
-        # exact intent before starting it and require recovery on ANY exception.
-        store.update(source_commit=source_commit, source_push_attempted=True,
-                     source_push_status="pending")
-        source_push_attempted = True
-        source.push(source_commit)
-        store.update(source_push_status="confirmed")
+            # Refresh immediately before committing; never override another writer.
+            source_base = source.prepare()
+            store.update(source_mutation_intent={"base_commit": source_base,
+                         "image": approval["image"], "candidate_id": approval["candidate_id"]})
+            if settings.get('proposal_workflow'):
+                request_tag = 'ha-core-install/' + secrets.token_hex(16)
+                source_commit = approval['proposal_sha']
+                store.update(merge_request_tag=request_tag)
+            else:
+                source_commit = source.pin(approval["image"], approval)
+            # A push may succeed remotely and then time out locally. Persist its
+            # exact intent before starting it and require recovery on ANY exception.
+            store.update(source_commit=source_commit, source_push_attempted=True,
+                         source_push_status="pending")
+            source_push_attempted = True
+            if settings.get('proposal_workflow'):
+                source.request_merge(approval, request_tag)
+                source_commit = source.wait_merge(approval)
+            else:
+                source.push(source_commit)
+            store.update(source_push_status="confirmed", source_commit=source_commit)
 
         # Journal before invoking Helm. A timeout is not proof that HA never
         # started or migrated data; neither Helm rollback nor a source revert

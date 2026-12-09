@@ -6,11 +6,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core_updates'))
-from model import Store
+from model import Store, version_tuple
+from runtime import release
 
 IMAGE = 'ghcr.io/home-assistant/home-assistant:2026.10.0@sha256:' + 'a' * 64
 
@@ -47,6 +48,57 @@ class ModelTests(unittest.TestCase):
         for image in ('latest', IMAGE.replace('2026.10.0@','2026.10.1@')):
             with self.assertRaises(ValueError): self.store.offer('2026.9.1','2026.10.0',image,'old','url')
         with self.assertRaises(ValueError): self.store.offer('2026.9.1','2026.10.0b1',IMAGE,'old','url')
+
+    def test_beta_is_exact_approved_and_single_use(self):
+        image = IMAGE.replace('2026.10.0', '2026.11.0b2')
+        offer = self.store.offer('2026.10.4', '2026.11.0b2', image, 'old', 'url')
+        body = {'action': 'install', 'target_version': '2026.11.0b2', 'candidate_id': offer['candidate_id']}
+        self.store.approve(body)
+        with self.assertRaises(RuntimeError):
+            self.store.approve(body)
+
+    def test_beta_order_never_offers_downgrade(self):
+        ordered = ['2026.10.4', '2026.11.0b2', '2026.11.0b10', '2026.11.0', '2026.11.1']
+        self.assertEqual(sorted(ordered, key=version_tuple), ordered)
+        for installed, target in [('2026.11.0b2', '2026.10.4'), ('2026.11.0', '2026.11.0b2')]:
+            self.store.offer(installed, target, IMAGE.replace('2026.10.0', target), 'old', 'url')
+            self.assertEqual(self.store.read()['stage'], 'idle')
+            self.assertEqual(self.store.read()['latest_version'], installed)
+
+    def test_stable_discovery_after_beta_success_does_not_advertise_downgrade(self):
+        self.store.update(stage='succeeded', target_version='2026.11.0b2', installed_version='2026.11.0b2')
+        state = self.store.offer('2026.11.0b2', '2026.10.4', IMAGE.replace('2026.10.0', '2026.10.4'), 'old', 'url')
+        self.assertEqual(state['stage'], 'succeeded')
+        self.assertEqual(state['latest_version'], '2026.11.0b2')
+
+    def test_version_rejects_mutable_development_and_malformed_tags(self):
+        for value in ['latest', 'beta', '2026.11.0.dev1', '2026.11.0rc1', '2026.11.0b0',
+                      '2026.11.0b02', '2026.11.0b2/other', '2026.11.0b2\n', None]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                version_tuple(value)
+
+    def test_release_default_remains_stable_only(self):
+        with patch('runtime.http_json', return_value={'tag_name': '2026.11.0b2', 'prerelease': True}):
+            with self.assertRaises(RuntimeError):
+                release()
+
+    def test_explicit_beta_release_checks_exact_tag_and_metadata(self):
+        target = '2026.11.0b2'
+        url = 'https://github.com/home-assistant/core/releases/tag/' + target
+        data = {'tag_name': target, 'html_url': url, 'prerelease': True, 'draft': False}
+        with patch('runtime.http_json', return_value=data) as query:
+            self.assertEqual(release({'release_version': target}), (target, url))
+            self.assertTrue(query.call_args.args[0].endswith('/tags/' + target))
+        for changes in [{'tag_name': '2026.11.0b3'}, {'prerelease': False}, {'draft': True}, {'html_url': 'https://invalid.test'}]:
+            with self.subTest(changes=changes), patch('runtime.http_json', return_value=data | changes):
+                with self.assertRaises(RuntimeError):
+                    release({'release_version': target})
+
+    def test_invalid_explicit_version_never_contacts_network(self):
+        with patch('runtime.http_json') as query:
+            with self.assertRaises(ValueError):
+                release({'release_version': '../../latest'})
+            query.assert_not_called()
 
     def test_failed_or_active_attempt_not_rearmed_by_same_release(self):
         for stage in ('failed','preparing','backup','deploying','recovery_required'):
@@ -99,7 +151,7 @@ class ModelTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(RuntimeError):self.store.reoffer_snapshot(body)
 
 from aiohttp.test_utils import TestClient, TestServer
-from server import create_app, recover_interrupted
+from server import TASKS, create_app, recover_interrupted
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -123,10 +175,112 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authentication_and_payload_rejections_start_nothing(self):
         self.assertEqual((await self.client.post('/approve',json=self.body)).status,403)
+        self.assertEqual((await self.client.post('/resume-merged',json={})).status,403)
         headers={'Authorization':'Bearer '+'a'*48}
         self.assertEqual((await self.client.post('/approve',json={},headers=headers)).status,422)
         self.assertEqual((await self.client.post('/approve',json=self.body|{'candidate_id':'0'*32},headers=headers)).status,409)
         self.assertEqual(self.calls,[])
+
+    async def test_non_ascii_authorization_is_forbidden_without_side_effects(self):
+        original_state = self.store.path.read_bytes()
+        routes = [('GET', '/status', None), ('POST', '/approve', self.body),
+                  ('POST', '/reoffer', self.body | {'action': 'reoffer'}),
+                  ('POST', '/resume-merged', {})]
+        for character in ('é', '☃'):
+            for method, path, body in routes:
+                with self.subTest(character=character, path=path), patch.multiple(
+                        self.store, read=DEFAULT, approve=DEFAULT,
+                        reoffer_snapshot=DEFAULT, reoffer=DEFAULT) as store_calls:
+                    response = await self.client.request(method, path, json=body, headers={
+                        'Authorization': 'Bearer ' + 'a' * 47 + character})
+                    self.assertEqual(response.status, 403)
+                    for call in store_calls.values():
+                        call.assert_not_called()
+                    self.assertEqual(self.store.path.read_bytes(), original_state)
+                    self.assertEqual(self.runtime.mock_calls, [])
+                    self.assertEqual(self.calls, [])
+                    self.assertEqual(self.client.server.app[TASKS], set())
+
+    async def test_connectivity_failure_does_not_consume_approval(self):
+        from urllib.error import URLError
+        before = self.store.path.read_bytes()
+        self.runtime.maintenance_idle.side_effect = URLError('private connection detail')
+        response = await self.client.post('/approve', json=self.body,
+            headers={'Authorization': 'Bearer ' + 'a' * 48})
+        self.assertEqual(response.status, 503)
+        self.assertNotIn('private', await response.text())
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+
+    async def test_resume_rejects_unapproved_state_without_side_effects(self):
+        before = self.store.path.read_bytes()
+        response = await self.client.post('/resume-merged', json={k: self.body[k]
+            for k in ('candidate_id', 'target_version')},
+            headers={'Authorization': 'Bearer ' + 'a' * 48})
+        self.assertEqual(response.status, 409)
+        self.assertEqual(self.store.path.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+
+    def prepare_merge_resume(self):
+        self.store.approve(self.body)
+        fields = dict(stage='recovery_required', backup_mode='scheduled',
+            source_push_attempted=True, source_push_status='pending',
+            helm_upgrade_attempted=None, backup_create_attempted=False,
+            backup_schedule_was_suspended=False, backup_schedule_restored=True,
+            preflight_job='ha-core-preflight-' + self.body['candidate_id'][:12],
+            approved_at=self.store.read()['approved_at'], proposal_sha='b' * 40,
+            previous_helm_revision='4', last_error='Core PR merge was not confirmed',
+            merge_wait_error=None)
+        self.store.update(**fields)
+        return fields
+
+    async def resume_client(self, calls):
+        await self.client.close()
+        def accepted(*args, **kwargs):
+            calls.append((args, kwargs))
+        self.client = TestClient(TestServer(create_app(self.store, self.runtime,
+            {'backup_mode': 'scheduled'}, 'a' * 48, worker=accepted)))
+        await self.client.start_server()
+
+    async def test_exact_merge_resume_is_accepted_once_and_preserves_approval(self):
+        fields = self.prepare_merge_resume()
+        calls = []
+        await self.resume_client(calls)
+        body = {key: self.body[key] for key in ('candidate_id', 'target_version')}
+        headers = {'Authorization': 'Bearer ' + 'a' * 48}
+        responses = await asyncio.gather(*[
+            self.client.post('/resume-merged', json=body, headers=headers) for _ in range(2)])
+        self.assertEqual(sorted(response.status for response in responses), [202, 409])
+        await asyncio.gather(*list(self.client.server.app[TASKS]))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], {'resume_merged': True})
+        self.assertIs(calls[0][0][0], self.store)
+        self.assertIs(calls[0][0][1], self.runtime)
+        current = self.store.read()
+        self.assertEqual(current['stage'], 'preparing')
+        self.assertEqual(current['approved_at'], fields['approved_at'])
+        self.assertEqual(current['proposal_sha'], fields['proposal_sha'])
+        self.assertEqual(current['merge_wait_error'], fields['last_error'])
+        self.assertEqual(current['last_error'], '')
+
+    async def test_unknown_backup_or_deployment_history_cannot_resume(self):
+        fields = self.prepare_merge_resume()
+        calls = []
+        await self.resume_client(calls)
+        body = {key: self.body[key] for key in ('candidate_id', 'target_version')}
+        for change in ({'backup_create_attempted': None},
+                       {'helm_upgrade_attempted': False},
+                       {'backup_schedule_restored': False}):
+            with self.subTest(change=change):
+                self.store.update(**(fields | change))
+                before = self.store.path.read_bytes()
+                response = await self.client.post('/resume-merged', json=body,
+                    headers={'Authorization': 'Bearer ' + 'a' * 48})
+                self.assertEqual(response.status, 409)
+                self.assertEqual(self.store.path.read_bytes(), before)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.client.server.app[TASKS], set())
+
     async def test_exact_approval_returns_202_and_second_returns_409(self):
         headers={'Authorization':'Bearer '+'a'*48}
         self.assertEqual((await self.client.post('/approve',json=self.body,headers=headers)).status,202)
@@ -134,6 +288,15 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.05)
         self.assertEqual(self.calls,[True])
         self.assertEqual(Store(self.store.path).read()['stage'],'preparing')
+
+    async def test_busy_maintenance_rejects_native_approval_without_consuming_it(self):
+        self.runtime.maintenance_idle.side_effect = RuntimeError('Private busy detail')
+        response = await self.client.post('/approve', json=self.body,
+            headers={'Authorization': 'Bearer ' + 'a' * 48})
+        self.assertEqual(response.status, 423)
+        self.assertNotIn('Private', await response.text())
+        self.assertEqual(self.store.read()['stage'], 'available')
+        self.assertEqual(self.calls, [])
 
     async def test_operator_reoffer_does_not_start_worker_or_replay_approval(self):
         self.store.approve(self.body);self.store.update(stage='failed')

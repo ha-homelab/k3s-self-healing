@@ -15,7 +15,7 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn(value, str(result))
 
     def test_device_model_and_github_authorship_are_allowed(self):
-        self.assertEqual(findings('fixture', 'iPhone Air; @4alvit; git@github.com:ha-homelab/k3s-self-healing.git'), [])
+        self.assertEqual(findings('fixture', 'Example Phone; @example-contributor; git@github.com:example/project.git'), [])
 
     def test_reserved_email_domain_does_not_allow_other_domains(self):
         self.assertFalse(findings('fixture', 'email@example.test'))
@@ -24,3 +24,10 @@ class PrivacyTests(unittest.TestCase):
     def test_documentation_address_allowed_private_endpoint_rejected(self):
         self.assertFalse(findings('fixture', 'http://192.0.2.10:8123'))
         self.assertTrue(findings('fixture', 'http://' + '.'.join(['192', '168', '77', '42'])))
+
+    def test_public_policy_contact_is_allowed_only_in_policy_files(self):
+        contact = 'alvit.work' + '@gmail.com'
+        for name in ('SECURITY.md', 'CODE_OF_CONDUCT.md'):
+            self.assertFalse(findings(name, contact))
+        self.assertTrue(findings('runtime.json', contact))
+        self.assertTrue(findings('SECURITY.md', 'someone' + '@gmail.com'))

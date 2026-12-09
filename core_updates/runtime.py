@@ -12,10 +12,33 @@ import subprocess
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener)
 
 from model import ACTIVE, version_tuple, validate_failed_reoffer
 from preflight import validate_placeholder_directories
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Never forward administrative credentials to a redirect target."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+async def reject_websocket_redirect(_session, _context, params):
+    """Stop the upgrade before contacting a redirected administrative endpoint."""
+    params.response.close()
+    raise RuntimeError("Administrative WebSocket redirects are not allowed")
+
+
+def urlopen(request, *, context=None, timeout=30):
+    """Open the selected endpoint directly, retaining normal TLS verification."""
+    opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context), NoRedirect())
+    try:
+        return opener.open(request, timeout=timeout)
+    except HTTPError as error:
+        error.close()  # Only status/headers are used; do not retain private error bodies.
+        raise
 
 
 class KubernetesError(RuntimeError):
@@ -95,17 +118,31 @@ def backup_containers(pod):
     return prepared[0], finished[0]
 
 
+def backup_mode(settings):
+    mode = settings.get("backup_mode", "full")
+    if mode not in ("full", "configuration", "scheduled"):
+        raise ValueError("backup_mode must be full, configuration or scheduled")
+    return mode
+
+
 def http_json(url, headers=None, timeout=30):
     with urlopen(Request(url, headers=headers or {}), timeout=timeout) as response:
         return json.load(response)
 
 
-def release():
-    d = http_json("https://api.github.com/repos/home-assistant/core/releases/latest",
+def release(settings=None):
+    selected = (settings or {}).get("release_version")
+    if selected is not None:
+        version_tuple(selected)
+    endpoint = "tags/" + selected if selected is not None else "latest"
+    d = http_json("https://api.github.com/repos/home-assistant/core/releases/" + endpoint,
                   {"Accept": "application/vnd.github+json", "User-Agent": "ha-approved-core-updater"})
     version_tuple(d["tag_name"])
-    if d.get("draft") or d.get("prerelease"):
-        raise RuntimeError("Release is not stable")
+    is_beta = "b" in d["tag_name"]
+    if (d.get("draft") or bool(d.get("prerelease")) != is_beta
+            or (selected is None and is_beta)
+            or (selected is not None and d["tag_name"] != selected)):
+        raise RuntimeError("Release does not match the configured stable or exact-version policy")
     expected = "https://github.com/home-assistant/core/releases/tag/" + d["tag_name"]
     if d.get("html_url") != expected:
         raise RuntimeError("Unexpected release URL")
@@ -165,8 +202,10 @@ class Runtime:
 
     async def _ha_entries(self):
         import aiohttp
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(reject_websocket_redirect)
         async with asyncio.timeout(30):
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trace_configs=[trace], trust_env=False) as session:
                 async with session.ws_connect(self.ha_url.replace("http://", "ws://").replace("https://", "wss://") + "/api/websocket") as ws:
                     await ws.receive_json()
                     await ws.send_json({"type": "auth", "access_token": self.ha_token})
@@ -324,9 +363,19 @@ class Runtime:
         spec["ttlSecondsAfterFinished"] = 7 * 86400
         pod = spec["template"]["spec"]
         _, final = backup_containers(pod)
+        if backup_mode(self.settings) == "configuration":
+            if ({item["name"] for item in pod.get("initContainers", [])} != {"prepare", "mysql-dump"}
+                    or len(pod["initContainers"]) != 2 or len(pod["containers"]) != 1):
+                raise RuntimeError("Unexpected native backup containers for configuration-only policy")
+            pod.pop("initContainers")
+            final["command"] = ["python", "/code/runner.py", "configuration"]
+            final.pop("args", None)
         final["env"] = [entry for entry in final.get("env", [])
                         if entry["name"] not in {"HA_UPDATE_RUN_ID", "HA_UPDATE_JOB_UID"}]
         final["env"].append({"name": "HA_UPDATE_RUN_ID", "value": update_run_id})
+        if backup_mode(self.settings) == "configuration":
+            final["env"].append({"name": "HA_UPDATE_JOB_UID", "valueFrom": {
+                "fieldRef": {"fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"}}})
         pod["automountServiceAccountToken"] = False
         return spec
 
@@ -334,6 +383,7 @@ class Runtime:
         sts = self.get("statefulsets", "home-assistant")
         live = sts["spec"]["template"]["spec"]
         pod = {"restartPolicy": "Never", "automountServiceAccountToken": False,
+               "dnsConfig": {"options": [{"name": "ndots", "value": "1"}]},
             "nodeSelector": deepcopy(live.get("nodeSelector", {})),
             "securityContext": {"runAsUser": 0, "runAsGroup": 0,
                                 "seccompProfile": {"type": "RuntimeDefault"}},
