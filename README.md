@@ -1,5 +1,12 @@
 # Home Assistant on k3s: recovery and maintenance
 
+[**Visual guide: process, boundaries and evidence**](docs/process-and-evidence.md)
+
+![Process overview; detailed steps and verification limits are in the visual guide.](docs/diagrams/core-update-flow.svg)
+
+[![Fuzzing: RC only](https://img.shields.io/badge/fuzzing-RC_only-blue)](docs/fuzzing.md)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15588/badge)](https://www.bestpractices.dev/projects/15588)
+
 Portable Home Assistant Container deployment recipes, companion services,
 approval-gated Core updates, verified backups, and recovery tools.
 
@@ -7,6 +14,10 @@ This public source tree contains generic code and synthetic examples. An
 installation's addresses, storage locations, notification recipients, credentials,
 device identifiers, and recovery archives belong in its private configuration.
 GitHub authorship and device model names are intentionally public.
+
+The reusable HA packages, blueprint and runtime tests are maintained directly
+in this repository. Edit and review them here; validation and source packaging
+use the checked-in files without fetching a separate configuration repository.
 
 ## What is included
 
@@ -21,6 +32,8 @@ GitHub authorship and device model names are intentionally public.
   a motion-light blueprint that recovers missed shutdowns after unavailability.
 - Offline fault-injection tests, HA runtime tests, source privacy checks, and
   deterministic source packaging.
+
+Docs index: [docs/README.md](docs/README.md).
 
 Kubernetes restarts failed Pods. Recovery from a lost node or damaged persistent
 storage is an operator procedure; one replica with local-path storage is not an
@@ -37,7 +50,7 @@ cd k3s-self-healing
 python3.14 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements-validation.txt
-python tools/validate.py
+python tools/validate.py --lint
 python -m unittest discover -s tests
 helm lint helm/native-recovery
 ```
@@ -67,6 +80,8 @@ not installed by the base Kustomization.
 
 - [Core updates and HA packages](docs/maintenance.md)
 - [Backup, storage and recovery](docs/recovery.md)
+- [Recorder storage budget and backpressure](docs/recorder-storage-budget.md)
+- [Recorder orphan deletion guard](docs/recorder-orphan-guard.md)
 - [Publication and privacy policy](docs/publication.md)
 - [Security and reporting](SECURITY.md)
 
@@ -76,8 +91,10 @@ the documented HA backup destination, credentials, and sufficient temporary
 space. The base HA deployment can use its ordinary SQLite recorder.
 
 Do not install backup or update workers until their prerequisites are satisfied.
-The updater writes image pins and approval receipts to the operator's selected
-deployment repository. Use a private deployment repository for those receipts.
+The updater commits only the two approved image-pin files to the operator's
+selected deployment repository. Approval receipts and the operation journal stay
+on its private state PVC; preserve them in private backups. See the
+[receipt boundary](docs/maintenance.md#private-approval-receipts).
 
 ## Source release
 
@@ -91,14 +108,23 @@ workstation timestamps, private source revision mapping, or runtime data.
 
 Original project code is MIT licensed. See `NOTICE` for upstream dependencies.
 
-## Candidate validation preparation
+## RC fuzz qualification
 
-[Bounded backup contract targets](docs/fuzzing.md) replay synthetic metadata and
-reviewed-profile mutations through the pure validators. The planned source
-release integration is documented in [the lifecycle design](docs/release-lifecycle-design.md).
+The published [v0.1.2-rc.1 release](https://github.com/ha-homelab/k3s-self-healing/releases/tag/v0.1.2-rc.1)
+contains the qualification report for that tag's exact source commit.
+
+[Bounded backup contract targets](docs/fuzzing.md) qualify release candidates by
+mutating synthetic metadata and reviewed profiles through the pure validators.
+The badge identifies RC-only capability; reports bind qualification to the source
+commit. See [the release lifecycle](docs/release-lifecycle-design.md) for the
+source release boundaries and separate installation acceptance.
 
 ## Source candidate releases
 
 Versioned beta/RC archives retain the exact public-source inventory and normalized
 archive layout. See [packaging and acceptance](docs/release-packaging.md) for
 frozen version plans, isolated source checks and separate installation acceptance.
+
+## Project maintenance
+
+See [contribution and testing policy](CONTRIBUTING.md), [conduct and confidential contact](CODE_OF_CONDUCT.md), [governance](GOVERNANCE.md), [roadmap](ROADMAP.md) and [security limits](SECURITY.md). OpenSSF Silver continuity is not established; full network-transport qualification remains incomplete.

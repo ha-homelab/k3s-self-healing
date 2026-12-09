@@ -15,11 +15,15 @@ import tempfile
 import time
 import traceback
 
-from .archive import create_archive, SourceChangedError
+from .archive import create_archive, SourceChangedError, validate_staged_capture, validate_wal_snapshot
 from .kubernetes import Kubernetes
+from .mysql_capture import prepare_capture, verified_capture, SQLITE_EXCLUDES
+from .local_capture import validate_local_capture, validate_sqlite_validation_mirror
 
 PROFILE = 'ha-homelab-dr-v1'
 SNAPSHOT_NAME = re.compile(r'\d{8}T\d{6}Z-[a-f0-9]{8}\Z')
+DEFAULT_ARCHIVE_TIMEOUT_SECONDS = 900
+MAX_ARCHIVE_TIMEOUT_SECONDS = 3600
 
 
 def timestamp():
@@ -139,13 +143,33 @@ def export_kubernetes(api, folder, config):
     return inventory
 
 
-def archive_component(source, work, name, metadata, excludes=(), generated_image_caches=()):
+def validate_archive_timeout(value):
+    if type(value) is not int or not 1 <= value <= MAX_ARCHIVE_TIMEOUT_SECONDS:
+        raise ValueError('archive_timeout_seconds must be an integer from 1 to 3600')
+    return value
+
+
+def archive_component(source, work, name, metadata, excludes=(), generated_image_caches=(),
+                      *, archive_timeout_seconds=DEFAULT_ARCHIVE_TIMEOUT_SECONDS, staged_capture=False,
+                      local_capture=None, wal_snapshot=None, sqlite_validation_mirror=None):
+    archive_timeout_seconds = validate_archive_timeout(archive_timeout_seconds)
+    validate_staged_capture(staged_capture)
+    local_capture = validate_local_capture(local_capture, staged_capture=staged_capture)
+    sqlite_validation_mirror = validate_sqlite_validation_mirror(sqlite_validation_mirror,
+                                                                local_capture=local_capture)
+    wal_snapshot = validate_wal_snapshot(wal_snapshot)
     destination = work / (name + '.tar.gz')
     try:
         # create_archive already retries three times under one shared deadline.
         # Repeating that operation here multiplied uploads and reset the budget.
-        result = create_archive(source, destination, excludes=list(excludes), timeout_seconds=900,
-                                generated_image_caches=list(generated_image_caches))
+        result = create_archive(source, destination, excludes=list(excludes),
+                                timeout_seconds=archive_timeout_seconds,
+                                generated_image_caches=list(generated_image_caches),
+                                staged_capture=staged_capture,
+                                **({'local_capture': local_capture} if local_capture is not None else {}),
+                                **({'wal_snapshot': wal_snapshot} if wal_snapshot is not None else {}),
+                                **({'sqlite_validation_mirror': sqlite_validation_mirror}
+                                   if sqlite_validation_mirror is not None else {}))
         return {'name': name, 'source': metadata, **result}
     except SourceChangedError as error:
         diagnostic = work / (name + '-source-change.private.json')
@@ -174,6 +198,19 @@ def cleanup_completed(root, keep):
 def run(config, root, *, host=Path('/host'), nfs=Path('/nfs-source'), api=None):
     from .restore import verify_snapshot
 
+    # Validate every entry before any filesystem write, API read or MQTT checkpoint,
+    # including optional sources that may be absent on this node.
+    for section in ('claims', 'host_sources'):
+        for item in config.get(section, []):
+            validate_archive_timeout(item.get('archive_timeout_seconds', DEFAULT_ARCHIVE_TIMEOUT_SECONDS))
+            validate_staged_capture(item.get('staged_capture', False))
+            validate_local_capture(item.get('local_capture'), staged_capture=item.get('staged_capture', False))
+            validate_sqlite_validation_mirror(item.get('sqlite_validation_mirror'),
+                                             local_capture=item.get('local_capture'))
+            validate_wal_snapshot(item.get('wal_snapshot'))
+
+    mysql_capture = prepare_capture(config, host)
+
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink():
@@ -201,6 +238,17 @@ def run(config, root, *, host=Path('/host'), nfs=Path('/nfs-source'), api=None):
         write_json(root / 'latest-attempt.json', {'state': 'running', 'snapshot': name, 'started_at': timestamp()})
         try:
             print('Starting private recovery snapshot', flush=True)
+            if mysql_capture is not None:
+                with verified_capture(config['k3s_mysql_capture']) as consumed_capture:
+                    if consumed_capture != mysql_capture:
+                        raise ValueError('K3s MySQL capture changed before component creation')
+                    component = archive_component(
+                        Path(config['k3s_mysql_capture']), work, 'k3s-mysql',
+                        {'type': 'mysql-kine', 'encrypted': True, 'capture': consumed_capture})
+                # Final descriptor/name checks must pass before this component
+                # becomes accepted snapshot metadata.
+                manifest['components'].append(component)
+                print('Captured encrypted K3s MySQL state', flush=True)
             state_root = work / '.kubernetes'
             collections = export_kubernetes(api, state_root, config)
             pods = api.list('/api/v1/pods')['items']
@@ -233,7 +281,13 @@ def run(config, root, *, host=Path('/host'), nfs=Path('/nfs-source'), api=None):
                     exclusions += [p.name + '/**' for p in source.iterdir()
                                    if p.name.startswith(('.ha-homelab-stage-', '.ha-homelab-backup-'))]
                 result = archive_component(source, work, item['name'], location, exclusions,
-                                           item.get('generated_image_caches', []))
+                                           item.get('generated_image_caches', []),
+                    archive_timeout_seconds=item.get('archive_timeout_seconds', DEFAULT_ARCHIVE_TIMEOUT_SECONDS),
+                    staged_capture=item.get('staged_capture', False),
+                    **({'local_capture': item['local_capture']} if item.get('local_capture') is not None else {}),
+                    **({'wal_snapshot': item['wal_snapshot']} if item.get('wal_snapshot') is not None else {}),
+                    **({'sqlite_validation_mirror': item['sqlite_validation_mirror']}
+                       if item.get('sqlite_validation_mirror') is not None else {}))
                 manifest['components'].append(result)
                 print('Captured ' + item['name'], flush=True)
             manifest['metadata']['optional_sources_absent'] = []
@@ -242,8 +296,17 @@ def run(config, root, *, host=Path('/host'), nfs=Path('/nfs-source'), api=None):
                 if item.get('optional') and not source.exists():
                     manifest['metadata']['optional_sources_absent'].append(item['path'])
                     continue
+                excludes = list(item.get('exclude', []))
+                if mysql_capture is not None and item['path'] == '/var/lib/rancher/k3s/server':
+                    excludes.extend(SQLITE_EXCLUDES)
                 manifest['components'].append(archive_component(source, work, item['name'],
-                    {'type': 'host', 'node': config['node'], 'path': item['path']}, item.get('exclude', [])))
+                    {'type': 'host', 'node': config['node'], 'path': item['path']}, excludes,
+                    archive_timeout_seconds=item.get('archive_timeout_seconds', DEFAULT_ARCHIVE_TIMEOUT_SECONDS),
+                    staged_capture=item.get('staged_capture', False),
+                    **({'local_capture': item['local_capture']} if item.get('local_capture') is not None else {}),
+                    **({'wal_snapshot': item['wal_snapshot']} if item.get('wal_snapshot') is not None else {}),
+                    **({'sqlite_validation_mirror': item['sqlite_validation_mirror']}
+                       if item.get('sqlite_validation_mirror') is not None else {})))
                 print('Captured ' + item['name'], flush=True)
             manifest['components'].append(archive_component(state_root, work, 'kubernetes',
                 {'type': 'api', 'version': api.get('/version')['gitVersion']}))

@@ -1,9 +1,11 @@
 """Approval updates journal ambiguous writes and never downgrade migrated HA."""
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -61,6 +63,7 @@ class FakeRuntime:
         self.restore_error = False
         self.patch_calls = 0
         self.failure_diagnostic = None
+        self.receipt_extra = {}
 
     def wait_update_visible(self, candidate_id):
         self.events.append(('visible_guard', candidate_id))
@@ -126,6 +129,7 @@ class FakeRuntime:
         self.receipt = {'update_run_id': 'e' * 32 if self.bad_receipt else RUN_ID,
                         'date': datetime.now(timezone.utc).isoformat(),
                         'backup_id': 'exact-native-backup', 'agents': ['synology']}
+        self.receipt.update(self.receipt_extra)
         return deepcopy(self.job_record)
 
     def backup_failure(self, name, uid, run_id, started_at):
@@ -133,7 +137,10 @@ class FakeRuntime:
 
     def preflight(self, name, image):
         self.events.append(('preflight', name))
-        assert self.store.data['backup_id'] == 'exact-native-backup'
+        if self.store.data.get('backup_mode') == 'scheduled':
+            assert not self.store.data.get('backup_id')
+        else:
+            assert self.store.data['backup_id'] == 'exact-native-backup'
         if self.preflight_error:
             raise RuntimeError('Target configuration rejected')
 
@@ -184,7 +191,7 @@ class WorkerFlowTests(unittest.TestCase):
         self.rt.current_image = TARGET
         return ''
 
-    def run_worker(self):
+    def run_worker(self, resume_merged=False, **settings):
         receipt_path = Mock()
         receipt_path.read_text.side_effect = lambda: json.dumps(self.rt.receipt)
         with patch.object(worker, 'Source', return_value=self.source), \
@@ -193,7 +200,7 @@ class WorkerFlowTests(unittest.TestCase):
              patch.object(worker, 'command', side_effect=self.command), \
              patch.object(worker, 'Path', return_value=receipt_path), \
              patch.object(worker.time, 'sleep'):
-            worker.run(self.store, self.rt, {'chart_version': '0.3.80', 'health_timeout_seconds': 5})
+            worker.run(self.store, self.rt, {'chart_version': '0.3.80', 'health_timeout_seconds': 5, **settings}, resume_merged=resume_merged)
 
     def assert_no_deploy(self):
         self.assertFalse(any(args[1] in {'upgrade', 'rollback'} for args in self.commands))
@@ -209,12 +216,149 @@ class WorkerFlowTests(unittest.TestCase):
         self.assertTrue(self.store.data['backup_schedule_restored'])
         self.assertFalse(self.rt.cron['spec']['suspend'])
         self.assertEqual(self.store.data['source_push_status'], 'confirmed')
-        self.assertEqual(self.events[0], ('visible_guard', RUN_ID))
+        self.assertEqual(self.events[0], ('persist', {'backup_mode': 'full'}))
+        self.assertEqual(self.events[1], ('visible_guard', RUN_ID))
         terminal = [index for index, (event, data) in enumerate(self.events)
                     if event == 'persist' and data.get('stage') == 'succeeded']
         restore = max(index for index, (event, _) in enumerate(self.events) if event == 'suspend')
         self.assertEqual(len(terminal), 1)
         self.assertGreater(terminal[0], restore)
+
+    def test_scheduled_policy_skips_archive_and_keeps_deployment_guards(self):
+        self.run_worker(backup_mode='scheduled')
+        self.assertEqual(self.store.data['stage'], 'succeeded')
+        names = [event[0] for event in self.events]
+        self.assertNotIn('backup_create', names)
+        self.assertNotIn('backup_spec', names)
+        self.assertNotIn('backup_wait', names)
+        self.assertLess(names.index('preflight'), names.index('source_push'))
+        self.assertLess(names.index('source_push'), names.index('helm_upgrade'))
+        self.assertFalse(self.rt.cron['spec']['suspend'])
+        self.assertTrue(self.store.data['backup_schedule_restored'])
+        self.assertFalse(self.store.data['backup_create_attempted'])
+
+    def test_scheduled_policy_still_blocks_rejected_configuration(self):
+        self.rt.preflight_error = True
+        self.run_worker(backup_mode='scheduled')
+        self.assertEqual(self.store.data['stage'], 'failed')
+        self.assert_no_deploy()
+        self.source.push.assert_not_called()
+        self.assertFalse(self.rt.cron['spec']['suspend'])
+
+    def prepare_merge_resume(self):
+        self.store.data.update(backup_mode='scheduled', source_push_attempted=True,
+            source_push_status='pending', helm_upgrade_attempted=None,
+            backup_create_attempted=False, backup_schedule_restored=True,
+            preflight_job='ha-core-preflight-' + RUN_ID[:12],
+            approved_at=datetime.now(timezone.utc).isoformat(), proposal_sha=COMMIT,
+            previous_helm_revision='4', merge_wait_error='Core PR merge was not confirmed')
+        self.rt.job_record = {'spec': {'template': {'spec': {'containers': [{'image': TARGET}]}}},
+            'status': {'conditions': [{'type': 'Complete', 'status': 'True'}],
+                       'completionTime': datetime.now(timezone.utc).isoformat()}}
+        self.source.wait_merge.return_value = COMMIT
+
+    def test_confirmed_merge_resume_preserves_prior_preflight_and_deployment_checks(self):
+        self.prepare_merge_resume()
+        self.run_worker(backup_mode='scheduled', resume_merged=True)
+        self.assertEqual(self.store.data['stage'], 'succeeded')
+        self.source.wait_merge.assert_called_once()
+        self.source.push.assert_not_called()
+        self.assertNotIn('preflight', [e[0] for e in self.events])
+        self.assertNotIn('backup_create', [e[0] for e in self.events])
+        self.assertTrue(self.store.data['backup_schedule_restored'])
+
+    def test_merge_resume_refuses_failed_or_different_image_preflight(self):
+        for change in ('failed', 'image', 'old', 'stale', 'future'):
+            with self.subTest(change=change):
+                self.setUp()
+                self.prepare_merge_resume()
+                if change == 'failed':
+                    self.rt.job_record['status']['conditions'][0]['type'] = 'Failed'
+                elif change == 'image':
+                    self.rt.job_record['spec']['template']['spec']['containers'][0]['image'] = BASE
+                elif change == 'stale':
+                    self.store.data['approved_at'] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+                    self.rt.job_record['status']['completionTime'] = (datetime.now(timezone.utc) - timedelta(minutes=90)).isoformat()
+                elif change == 'future':
+                    self.rt.job_record['status']['completionTime'] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+                else:
+                    self.rt.job_record['status']['completionTime'] = '2020-01-01T00:00:00+00:00'
+                self.run_worker(backup_mode='scheduled', resume_merged=True)
+                self.assertEqual(self.store.data['stage'], 'recovery_required')
+                self.assert_no_deploy()
+
+    def test_merge_resume_refuses_any_prior_deployment(self):
+        self.prepare_merge_resume()
+        self.store.data['helm_upgrade_attempted'] = True
+        self.run_worker(backup_mode='scheduled', resume_merged=True)
+        self.assertEqual(self.store.data['stage'], 'recovery_required')
+        self.assert_no_deploy()
+
+    def test_configuration_policy_requires_exact_non_history_receipt(self):
+        self.rt.receipt_extra = {'backup_mode': 'configuration',
+            'recorder_history_included': False, 'recorder': None, 'update_job_uid': 'job-uid'}
+        self.run_worker(backup_mode='configuration')
+        self.assertEqual(self.store.data['stage'], 'succeeded')
+        self.assertEqual(self.store.data['backup_mode'], 'configuration')
+
+    def test_proposal_merge_occurs_after_backup_and_preflight_before_deploy(self):
+        self.store.data.update(proposal_sha=COMMIT, pull_request_number=23)
+        self.source.proposal.return_value = {'proposal_sha': COMMIT}
+        self.source.request_merge.side_effect = lambda *args: self.events.append(('request_merge', args))
+        self.source.wait_merge.side_effect = lambda *args: self.events.append(('merge_confirmed', args)) or 'e' * 40
+        self.run_worker(proposal_workflow=True)
+        self.assertEqual(self.store.data['stage'], 'succeeded')
+        names = [event[0] for event in self.events]
+        for before, after in [('backup_wait', 'preflight'), ('preflight', 'request_merge'),
+                              ('request_merge', 'merge_confirmed'), ('merge_confirmed', 'helm_upgrade')]:
+            self.assertLess(names.index(before), names.index(after))
+        self.source.pin.assert_not_called()
+        self.source.push.assert_not_called()
+        tag = self.source.request_merge.call_args.args[1]
+        self.assertRegex(tag, r'^ha-core-install/[0-9a-f]{32}$')
+        self.assertNotIn(RUN_ID, tag)
+
+    def test_changed_proposal_stops_before_backup_and_deployment(self):
+        self.store.data.update(proposal_sha=COMMIT, pull_request_number=23)
+        self.source.proposal.return_value = {'proposal_sha': 'e' * 40}
+        self.run_worker(proposal_workflow=True)
+        self.source.request_merge.assert_not_called()
+        self.assertFalse(any(name == 'backup_wait' for name, _ in self.events))
+        self.assert_no_deploy()
+
+    def test_unconfirmed_pr_merge_never_deploys(self):
+        self.store.data.update(proposal_sha=COMMIT, pull_request_number=23)
+        self.source.proposal.return_value = {'proposal_sha': COMMIT}
+        self.source.wait_merge.side_effect = RuntimeError('Merge timed out')
+        self.run_worker(proposal_workflow=True)
+        self.assertEqual(self.store.data['stage'], 'recovery_required')
+        self.assert_no_deploy()
+
+    def test_configuration_policy_cannot_consume_old_full_receipt(self):
+        self.run_worker(backup_mode='configuration')
+        self.assertEqual(self.store.data['stage'], 'failed')
+        self.assert_no_deploy()
+
+    def test_full_policy_cannot_consume_configuration_only_receipt(self):
+        self.rt.receipt_extra = {'backup_mode': 'configuration', 'recorder': None,
+            'recorder_history_included': False, 'update_job_uid': 'job-uid'}
+        self.run_worker()
+        self.assertEqual(self.store.data['stage'], 'failed')
+        self.assert_no_deploy()
+
+    def test_configuration_policy_refuses_another_job_receipt(self):
+        self.rt.receipt_extra = {'backup_mode': 'configuration', 'recorder': None,
+            'recorder_history_included': False, 'update_job_uid': 'wrong-job'}
+        self.run_worker(backup_mode='configuration')
+        self.assertEqual(self.store.data['stage'], 'failed')
+        self.assert_no_deploy()
+
+    def test_invalid_policy_stops_before_external_mutations(self):
+        self.run_worker(backup_mode='disabled')
+        self.assertTrue(all(kind == 'persist' for kind, _ in self.events))
+        self.assertEqual(self.store.data['stage'], 'failed')
+        self.assertEqual(self.store.data['last_error'], 'backup_mode must be full, configuration or scheduled')
+        self.assert_no_deploy()
 
     def test_guard_not_published_in_ha_prevents_all_mutations(self):
         self.rt.guard_error = True
@@ -345,6 +489,8 @@ class SourcePinTests(unittest.TestCase):
         (self.path / 'native_backup/cronjob.yaml').write_text(self.backup)
         self.source = worker.Source({})
         self.source.path = self.path
+        self.source.approval_path = self.path.parent / (self.path.name + '-receipts')
+        self.addCleanup(shutil.rmtree, self.source.approval_path, True)
         self.source.git = Mock(return_value=COMMIT)
         self.approval = {'candidate_id': RUN_ID, 'target_version': '2026.10.0',
                          'image': TARGET, 'base_image': BASE, 'approved_at': 'approved',
@@ -365,6 +511,63 @@ class SourcePinTests(unittest.TestCase):
         self.assertIn('# Official MySQL', actual_text)
         self.assertIn('&security', actual_text)
         self.assertFalse(any(call.args[0] == 'push' for call in self.source.git.call_args_list))
+        self.source.git.assert_any_call('add', 'helm/values-pajikos.yaml', 'native_backup/cronjob.yaml')
+        receipt = self.source.approval_path / (RUN_ID + '.json')
+        self.assertEqual(json.loads(receipt.read_text()), self.approval)
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.source.approval_path.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((self.path / 'core_updates/approvals').exists())
+
+    def test_existing_receipt_is_not_replaced_or_committed(self):
+        self.source.pin(TARGET, self.approval)
+        receipt = self.source.approval_path / (RUN_ID + '.json')
+        original = receipt.read_bytes()
+        self.source.git.reset_mock()
+        with self.assertRaises(FileExistsError):
+            self.source.pin(TARGET, {**self.approval, 'backup_id': 'different-private-id'})
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(list(self.source.approval_path.iterdir()), [receipt])
+        self.source.git.assert_not_called()
+
+    def test_real_git_commit_contains_only_image_pin_files(self):
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=self.path,
+                                           env=self.source.env, text=True).strip()
+        git('init', '--quiet')
+        git('config', 'commit.gpgsign', 'false')
+        git('config', 'core.hooksPath', '/dev/null')
+        git('add', 'helm/values-pajikos.yaml', 'native_backup/cronjob.yaml')
+        git('commit', '--quiet', '-m', 'Synthetic baseline')
+        self.source.git = git
+        commit = self.source.pin(TARGET, self.approval)
+        self.assertEqual(set(git('diff-tree', '--no-commit-id', '--name-only', '-r', commit).splitlines()),
+                         {'helm/values-pajikos.yaml', 'native_backup/cronjob.yaml'})
+        self.assertEqual(git('status', '--porcelain'), '')
+        self.assertNotIn('approvals/', git('ls-tree', '-r', '--name-only', commit))
+        self.assertEqual(json.loads((self.source.approval_path / (RUN_ID + '.json')).read_text()),
+                         self.approval)
+
+    def test_public_or_checkout_receipt_directory_blocks_source_mutation(self):
+        self.source.approval_path.mkdir(mode=0o755)
+        self.source.approval_path.chmod(0o755)
+        for directory in (self.source.approval_path, self.path / 'receipts'):
+            with self.subTest(directory=directory):
+                self.source.approval_path = directory
+                with self.assertRaises(RuntimeError):
+                    self.source.pin(TARGET, self.approval)
+                self.assertEqual((self.path / 'helm/values-pajikos.yaml').read_text(), self.values)
+                self.assertEqual((self.path / 'native_backup/cronjob.yaml').read_text(), self.backup)
+                self.source.git.assert_not_called()
+
+    def test_symlinked_receipt_directory_is_rejected(self):
+        target = self.path / 'private-target'
+        target.mkdir(mode=0o700)
+        self.source.approval_path.symlink_to(target, target_is_directory=True)
+        self.addCleanup(self.source.approval_path.unlink, missing_ok=True)
+        with self.assertRaises((RuntimeError, OSError)):
+            self.source.pin(TARGET, self.approval)
+        self.assertEqual(list(target.iterdir()), [])
+        self.source.git.assert_not_called()
 
     def test_ambiguous_backup_container_refuses_all_source_edits(self):
         broken = self.backup.replace('name: prepare', 'name: unexpected')
@@ -385,6 +588,7 @@ class RuntimeJobTests(unittest.TestCase):
         cron = next(item for item in yaml.safe_load_all(ROOT.joinpath('native_backup/cronjob.yaml').read_text()) if item['kind'] == 'CronJob')
         before = deepcopy(cron)
         rt = runtime.Runtime.__new__(runtime.Runtime)
+        rt.settings = {}
         rt.get = Mock(return_value=cron)
         spec = rt.backup_spec(RUN_ID)
         pod = spec['template']['spec']
@@ -392,6 +596,25 @@ class RuntimeJobTests(unittest.TestCase):
         self.assertFalse(pod['automountServiceAccountToken'])
         self.assertEqual(cron, before)
         self.assertEqual(pod['initContainers'][1], before['spec']['jobTemplate']['spec']['template']['spec']['initContainers'][1])
+
+    def test_configuration_job_has_no_database_client_and_preserves_weekly_template(self):
+        cron = next(item for item in yaml.safe_load_all(ROOT.joinpath('native_backup/cronjob.yaml').read_text()) if item['kind'] == 'CronJob')
+        before = deepcopy(cron)
+        rt = runtime.Runtime.__new__(runtime.Runtime)
+        rt.settings = {'backup_mode': 'configuration'}
+        rt.get = Mock(return_value=cron)
+        pod = rt.backup_spec(RUN_ID)['template']['spec']
+        self.assertNotIn('initContainers', pod)
+        self.assertEqual(pod['containers'][0]['command'], ['python', '/code/runner.py', 'configuration'])
+        identity = next(e for e in pod['containers'][0]['env'] if e['name'] == 'HA_UPDATE_JOB_UID')
+        self.assertIn('controller-uid', identity['valueFrom']['fieldRef']['fieldPath'])
+        self.assertEqual(cron, before)
+
+    def test_backup_policy_rejects_unknown_or_malformed_values(self):
+        self.assertEqual(runtime.backup_mode({}), 'full')
+        for value in (None, True, False, [], {}, '', 'skip', 'Full'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                runtime.backup_mode({'backup_mode': value})
 
     def test_preflight_mounts_config_subpath_readonly_and_without_hostnetwork(self):
         rt = runtime.Runtime.__new__(runtime.Runtime)

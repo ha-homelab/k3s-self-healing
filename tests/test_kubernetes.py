@@ -70,6 +70,7 @@ class CheckpointTests(unittest.IsolatedAsyncioTestCase):
         fake_aiohttp = SimpleNamespace(
             ClientSession=lambda **_: session,
             ClientTimeout=lambda **values: values,
+            TraceConfig=lambda: SimpleNamespace(on_request_redirect=[]),
             WSMsgType=SimpleNamespace(BINARY=2, ERROR=258),
         )
         real_timeout = asyncio.timeout
@@ -159,6 +160,8 @@ class ReadRetryTests(unittest.TestCase):
         errors += [HTTPError(self.client.base, code, "offline HTTP fixture", {}, None)
                    for code in (401, 403, 500)]
         for error in errors:
+            if isinstance(error, HTTPError):
+                self.addCleanup(error.close)
             with self.subTest(error=type(error).__name__):
                 with patch.object(kubernetes, "urlopen", side_effect=error) as opened, patch.object(
                     kubernetes.time, "sleep"

@@ -28,7 +28,7 @@ import zipfile
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import prepare_version
@@ -76,6 +76,10 @@ class LedgerGitHub(legacy_tests.FakeGitHub):  # pylint: disable=too-many-instanc
         self.evidence_by_run = {}
         self.evidence_archives = {}
         self.jobs_by_run = {}
+
+    def create_release_once(self, body):
+        """The in-memory API models the normal successful create response."""
+        return self.api("releases", "POST", body)
 
     def api(self, path, method="GET", body=None):
         if path.startswith("compare/"):
@@ -717,6 +721,54 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.gh.save_completed_evidence(raw)
         return result, plan, json.loads(raw)
 
+    def fresh_attempt(self, attempt=2):
+        """Supply real-shaped current execution clocks for receipt-focused tests."""
+        self.gh.runs[99].update(run_attempt=attempt, run_started_at="2026-09-12T02:00:00Z")
+        os.environ["GITHUB_RUN_ATTEMPT"] = str(attempt)
+        for job in self.gh.jobs:
+            job.update(run_attempt=attempt, started_at="2026-09-12T02:01:00Z",
+                       completed_at="2026-09-12T02:03:00Z", steps=[{
+                           "name": "Validate fixture", "status": "completed", "conclusion": "success",
+                           "started_at": "2026-09-12T02:01:30Z", "completed_at": "2026-09-12T02:02:30Z",
+                       }])
+
+
+    def test_fresh_packages_reject_cloned_validation_success(self):
+        """New IDs and attempt numbers cannot refresh old validation executions."""
+        lifecycle.prepare(self.args)
+        self.fresh_attempt()
+        old = copy.deepcopy(self.gh.jobs[0])
+        old.update(id=201, name="checks / CI gate", started_at="2026-09-12T01:00:00Z",
+                   completed_at="2026-09-12T01:05:00Z")
+        old["steps"][0].update(started_at="2026-09-12T01:01:00Z", completed_at="2026-09-12T01:04:00Z")
+        self.gh.jobs.append(old)
+        self.build_current()
+        with self.assertRaisesRegex(rc.ReleaseError, "predates"):
+            lifecycle.publish_versioned(self.args)
+        self.assertEqual(self.gh.writes, [])
+
+
+    def test_partial_rerun_rejects_prior_attempt_package_before_publication(self):
+        lifecycle.prepare(self.args)
+        self.build_current()
+        self.fresh_attempt()
+        ledger = copy.deepcopy(self.gh.ledger)
+        with self.assertRaisesRegex(ValueError, "different package producer attempt"):
+            lifecycle.publish_versioned(self.args)
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertFalse(rc.EVIDENCE.exists())
+
+
+    def test_complete_current_attempt_packages_publish_normally(self):
+        self.fresh_attempt()
+        lifecycle.prepare(self.args)
+        self.build_current()
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(json.loads(rc.EVIDENCE.read_bytes())["run_attempt"], 2)
+
+
     def declare_json_artifact(self):
         self.policy["versioning"]["artifacts"] = [
             {
@@ -1027,6 +1079,237 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
             lifecycle.prepare(self.args)
         self.assertEqual(self.gh.ledger_writes, [])
 
+    def configure_source_notes(self, text):
+        """Serve real source-bound changelog bytes through the publication parser."""
+        self.policy["release_notes"] = "CHANGELOG.md"
+        self.gh.source_policies[SHA] = self.policy
+        Path(rc.POLICY).write_bytes(rc.json_bytes(self.policy))
+        raw = text.encode()
+        response = {
+            "type": "file", "path": "CHANGELOG.md", "encoding": "base64",
+            "content": base64.b64encode(raw).decode(), "size": len(raw),
+            "sha": rc.hashlib.sha1(
+                b"blob " + str(len(raw)).encode() + b"\0" + raw,
+                usedforsecurity=False,
+            ).hexdigest(),
+        }
+        original = self.gh.api
+
+        def with_notes(path, method="GET", body=None):
+            if path == f"contents/CHANGELOG.md?ref={SHA}":
+                self.assertEqual((method, body), ("GET", None))
+                return response
+            return original(path, method, body)
+
+        self.enterContext(patch.object(self.gh, "api", side_effect=with_notes))
+        return response
+
+    def test_prepare_rejects_invalid_source_notes_before_any_reservation(self):
+        for channel, event in (
+            ("nightly", "schedule"), ("beta", "push"),
+            ("nightly", "workflow_dispatch"), ("beta", "workflow_dispatch"),
+            ("rc", "workflow_dispatch"),
+        ):
+            with self.subTest(channel=channel, event=event):
+                self.start_run(channel, 99)
+                self.gh.runs[99]["event"] = event
+                os.environ["GITHUB_EVENT_NAME"] = event
+                self.configure_source_notes("## [1.2.3]\n### Security\nKeep TLS enabled.\n")
+                with self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"):
+                    lifecycle.prepare(self.args)
+                self.assertFalse(self.gh.branch)
+                self.assertIsNone(self.gh.ledger)
+                self.assertEqual(self.gh.ledger_writes, [])
+                self.assertEqual(self.gh.writes, [])
+                self.assertFalse(lifecycle.PLAN.exists())
+
+    def check_notes_utf8_limit(self, channel, run_id=99, parent_tag=None):
+        self.start_run(channel, run_id, parent_tag)
+        description = (
+            f"Final build from accepted {parent_tag}; new verified package bytes."
+            if parent_tag
+            else f"{channel} candidate with a version fixed before compilation."
+        )
+        expected_provenance = (
+            description + f"\n\nSource: `{SHA}`\n\n"
+            f"Validation: https://github.com/{REPO}/actions/runs/{run_id}\n\n"
+            f"See `{rc.MANIFEST}` for package hashes and version input evidence."
+        )
+        placeholder = lifecycle.create_marker(REPO, self.gh.runs[run_id], "0" * 64, "0" * 64)
+        expected_provenance += placeholder
+        template = (
+            "## [1.2.3]\n\n### Fixed\n\nX\n\n"
+            "### Upgrade\n\nNo migration is required.\n\n"
+            "### Security\n\nKeep TLS verification enabled.\n"
+        )
+        self.configure_source_notes(template)
+        initial = rc.release_notes(self.gh, "v1.2.3", SHA, expected_provenance)
+        remaining = 125_000 - len(initial.encode("utf-8"))
+        padding = "é" * (remaining // 2) + "x" * (remaining % 2)
+        exact = template.replace("\nX\n", "\nX" + padding + "\n")
+        self.configure_source_notes(exact.replace("\nX", "\nXx", 1))
+        ledger = copy.deepcopy(self.gh.ledger)
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        mutations = copy.deepcopy(self.gh.writes)
+        plan = lifecycle.PLAN.read_bytes() if lifecycle.PLAN.exists() else None
+        with (
+            patch.object(lifecycle, "reserve_plan", side_effect=AssertionError("reserved oversized notes")) as reserve,
+            patch.object(Path, "write_bytes", side_effect=AssertionError("wrote oversized plan")) as write,
+            self.assertRaisesRegex(rc.ReleaseError, "Release notes are too large"),
+        ):
+            lifecycle.prepare(self.args)
+        reserve.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertEqual(self.gh.ledger_writes, writes)
+        self.assertEqual(self.gh.writes, mutations)
+        self.assertEqual(lifecycle.PLAN.read_bytes() if lifecycle.PLAN.exists() else None, plan)
+        self.configure_source_notes(exact)
+        expected_body = rc.release_notes(self.gh, "v1.2.3", SHA, expected_provenance)
+        self.assertEqual(len(expected_body.encode("utf-8")), 125_000)
+        self.assertLess(len(expected_body), 125_000)
+        with (patch.object(lifecycle, "candidate_provenance", wraps=lifecycle.candidate_provenance) as provenance,
+              patch.object(lifecycle.secrets, "token_hex", return_value="a" * 64)):
+            lifecycle.prepare(self.args)
+            built = self.build_current()
+            result = lifecycle.publish_versioned(self.args)
+        actual_marker = lifecycle.create_marker(REPO, self.gh.runs[run_id], versions.plan_digest(built), "a" * 64)
+        expected_body = expected_body.replace(placeholder, actual_marker)
+        self.assertEqual(
+            [call.args for call in provenance.call_args_list],
+            [(REPO, channel, SHA, run_id, parent_tag)] * 2,
+        )
+        published = next(item for item in self.gh.releases.values() if item["tag_name"] == result["tag"])
+        self.assertEqual(published["body"], expected_body)
+
+    def test_beta_notes_utf8_limit_before_reservation(self):
+        self.check_notes_utf8_limit("beta")
+
+    def test_rc_notes_utf8_limit_before_reservation(self):
+        self.check_notes_utf8_limit("rc")
+
+    def test_nightly_notes_utf8_limit_before_reservation(self):
+        self.check_notes_utf8_limit("nightly")
+
+    def test_final_build_notes_utf8_limit_before_reservation(self):
+        self.configure_source_notes(
+            "## [1.2.3]\n### Upgrade\nNo migration is required.\n"
+            "### Security\nKeep TLS verification enabled.\n"
+        )
+        candidate, _, _ = self.release_run("rc", 100)
+        self.check_notes_utf8_limit("stable", 101, candidate["tag"])
+
+    def test_prepare_valid_notes_preserve_existing_plan_on_retry(self):
+        self.configure_source_notes(
+            "## [1.2.3]\n### Upgrade\nRetain the previous package for rollback.\n"
+            "### Security\nKeep TLS verification enabled.\n"
+        )
+        first = lifecycle.prepare(self.args)
+        plan = lifecycle.PLAN.read_bytes()
+        ledger = copy.deepcopy(self.gh.ledger)
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        self.gh.runs[99]["run_attempt"] = 2
+        second = lifecycle.prepare(self.args)
+        self.assertEqual(first["build"], "true")
+        self.assertEqual(second["build"], "true")
+        self.assertEqual(lifecycle.PLAN.read_bytes(), plan)
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertEqual(len(self.gh.ledger_writes), 1)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_prepare_notes_failure_preserves_existing_reservation_and_plan(self):
+        lifecycle.prepare(self.args)
+        previous = lifecycle.PLAN.read_bytes()
+        ledger = copy.deepcopy(self.gh.ledger)
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        self.configure_source_notes("## [1.2.3]\nNo upgrade or security guidance.\n")
+        with self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"):
+            lifecycle.prepare(self.args)
+        self.assertEqual(lifecycle.PLAN.read_bytes(), previous)
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertEqual(self.gh.ledger_writes, writes)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_closed_push_still_skips_invalid_notes_without_a_new_build(self):
+        self.configure_source_notes("## [1.2.3]\nNo new release is requested.\n")
+        self.gh.refs["v1.2.3"] = {
+            "ref": "refs/tags/v1.2.3", "object": {"type": "commit", "sha": SHA},
+        }
+        self.gh.runs[99]["event"] = "push"
+        os.environ["GITHUB_EVENT_NAME"] = "push"
+        result = lifecycle.prepare(self.args)
+        self.assertEqual(result["status"], "version-required")
+        self.assertEqual(result["build"], "false")
+        self.assertFalse(self.gh.branch)
+        self.assertFalse(lifecycle.PLAN.exists())
+
+    def test_final_build_rejects_notes_before_its_new_reservation(self):
+        self.configure_source_notes(
+            "## [1.2.3]\n### Upgrade\nRetain the previous package for rollback.\n"
+            "### Security\nKeep TLS verification enabled.\n"
+        )
+        candidate, _, _ = self.release_run("rc", 100)
+        self.start_run("stable", 101, candidate["tag"])
+        self.configure_source_notes("## [1.2.3]\nMissing required guidance.\n")
+        ledger = copy.deepcopy(self.gh.ledger)
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        mutations = copy.deepcopy(self.gh.writes)
+        plan = lifecycle.PLAN.read_bytes()
+        with self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"):
+            lifecycle.prepare(self.args)
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertEqual(self.gh.ledger_writes, writes)
+        self.assertEqual(self.gh.writes, mutations)
+        self.assertEqual(lifecycle.PLAN.read_bytes(), plan)
+
+    def test_byte_promotion_prepare_does_not_parse_current_checkout_notes(self):
+        self.policy = policy("promote-bytes")
+        self.gh.source_policies[SHA] = self.policy
+        Path(rc.POLICY).write_bytes(rc.json_bytes(self.policy))
+        candidate, _, _ = self.release_run("rc", 100)
+        self.start_run("stable", 101, candidate["tag"])
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        with patch.object(rc, "release_notes", side_effect=AssertionError("unexpected notes read")):
+            result = lifecycle.prepare(self.args)
+        self.assertEqual(result["build"], "false")
+        self.assertEqual(self.gh.ledger_writes, writes)
+
+    def test_prepare_without_notes_policy_does_not_add_a_notes_read(self):
+        with patch.object(rc, "release_notes", side_effect=AssertionError("unexpected notes read")):
+            result = lifecycle.prepare(self.args)
+        self.assertEqual(result["build"], "true")
+        self.assertEqual(len(self.gh.ledger_writes), 1)
+
+    def test_prepare_validates_notes_after_manual_or_tag_derived_version_selection(self):
+        self.policy.pop("version_file")
+        for tag_derived in (False, True):
+            with self.subTest(tag_derived=tag_derived):
+                self.policy["version_from_tags"] = tag_derived
+                self.configure_source_notes("## [1.2.3]\nMissing required guidance.\n")
+                inputs = {"channel": "beta", "expected_sha": SHA}
+                if not tag_derived:
+                    inputs["version"] = "1.2.3"
+                Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps({"inputs": inputs}))
+                with patch.object(lifecycle.client, "next_tag_version", return_value="1.2.3") as resolve:
+                    with self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"):
+                        lifecycle.prepare(self.args)
+                self.assertEqual(resolve.call_count, int(tag_derived))
+                self.assertFalse(self.gh.branch)
+                self.assertEqual(self.gh.ledger_writes, [])
+                self.assertFalse(lifecycle.PLAN.exists())
+
+    def test_prepare_rejects_source_notes_with_wrong_git_identity(self):
+        response = self.configure_source_notes(
+            "## [1.2.3]\n### Upgrade\nRetain the previous package for rollback.\n"
+            "### Security\nKeep TLS verification enabled.\n"
+        )
+        response["sha"] = "0" * 40
+        with self.assertRaisesRegex(rc.ReleaseError, "Git blob identity mismatch"):
+            lifecycle.prepare(self.args)
+        self.assertFalse(self.gh.branch)
+        self.assertEqual(self.gh.ledger_writes, [])
+        self.assertFalse(lifecycle.PLAN.exists())
+
     def test_prepare_build_receipt_publish_keeps_exact_identity(self):
         result = lifecycle.prepare(self.args)
         self.assertEqual(result["build"], "true")
@@ -1163,6 +1446,123 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(result["status"], "published")
         self.assertEqual(result["tag"], plan["tag"])
         self.assertEqual(json.loads(rc.EVIDENCE.read_bytes())["source_sha"], SHA)
+
+    def _reject_newer_automatic_source_snapshot(self, scheduled):
+        if scheduled:
+            self.build_schedule()
+        else:
+            self.automatic_build()
+        ledger = copy.deepcopy(self.gh.ledger)
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        notes = rc.release_notes
+
+        def advance_after_last_supersession_check(*args, **kwargs):
+            result = notes(*args, **kwargs)
+            self.advance_default()
+            return result
+
+        with (patch.object(rc, 'release_notes', side_effect=advance_after_last_supersession_check),
+              self.assertRaisesRegex(rc.ReleaseError, 'Default branch moved before source snapshot')):
+            lifecycle.publish_versioned(self.args)
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertEqual(self.gh.ledger_writes, writes)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_automatic_beta_rejects_newer_source_snapshot(self):
+        self._reject_newer_automatic_source_snapshot(False)
+
+    def test_scheduled_nightly_rejects_newer_source_snapshot(self):
+        self._reject_newer_automatic_source_snapshot(True)
+
+    def test_automatic_source_snapshot_rejects_missing_or_nonobject_ref(self):
+        self.automatic_build()
+        ledger = copy.deepcopy(self.gh.ledger)
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        notes, api = rc.release_notes, self.gh.api
+        for response in (None, [], {}, {"object": None}, {"object": []}, {"object": "invalid"}):
+            captured = False
+
+            def finish_notes(*args, **kwargs):
+                nonlocal captured
+                result = notes(*args, **kwargs)
+                captured = True
+                return result
+
+            def malformed_capture(path, *args, **kwargs):
+                if captured and path == "git/ref/heads/main":
+                    return response
+                return api(path, *args, **kwargs)
+
+            with (self.subTest(response=response),
+                  patch.object(rc, "release_notes", side_effect=finish_notes),
+                  patch.object(self.gh, "api", side_effect=malformed_capture),
+                  self.assertRaisesRegex(rc.ReleaseError, "Default branch moved before source snapshot")):
+                lifecycle.publish_versioned(self.args)
+            self.assertEqual(self.gh.ledger, ledger)
+            self.assertEqual(self.gh.ledger_writes, writes)
+            self.assertEqual(self.gh.writes, [])
+
+    def _reject_automatic_source_move_after_upload(self, scheduled, recover, rename=False):
+        plan = self.build_schedule() if scheduled else self.automatic_build()
+        upload = self.gh.upload
+        reader = Mock()
+        reader.json.side_effect = lambda path: (
+            copy.deepcopy(self.gh.releases[int(path.split('/')[1])])
+            if path.startswith('releases/') else self.gh.api(path))
+        reader.pages.side_effect = self.gh.pages
+
+        def create(body):
+            result = self.gh.api('releases', 'POST', body)
+            if recover:
+                self.gh.releases[result['id']].update(
+                    published_at=None, author={'id': 41898282}, assets=[],
+                    url=f"https://api.github.com/repos/{REPO}/releases/{result['id']}",
+                )
+                raise rc.AmbiguousCreate('response lost')
+            return result
+
+        def move_source(*args, **kwargs):
+            result = upload(*args, **kwargs)
+            if rename:
+                self.gh.info['default_branch'] = 'replacement'
+            else:
+                self.advance_default()
+            return result
+
+        with (patch.object(self.gh, 'create_release_once', side_effect=create) as called,
+              patch.object(self.gh, 'upload', side_effect=move_source),
+              patch.object(rc, 'CreateReadback', return_value=reader),
+              self.assertRaisesRegex(rc.ReleaseError, 'Automatic publication default (branch|source) changed')):
+            lifecycle.publish_versioned(self.args)
+        called.assert_called_once()
+        draft = next(r for r in self.gh.releases.values() if r['tag_name'] == plan['tag'])
+        self.assertTrue(draft['draft'])
+        self.assertTrue(self.gh.assets[draft['id']])
+        self.assertEqual(self.gh.ledger['publication_floor'], plan['build_number'])
+        self.assertEqual(len(self.gh.ledger_writes), 2)
+        self.assertFalse(any(method == 'PATCH' for _, method, _ in self.gh.writes))
+
+    def test_automatic_beta_rechecks_source_after_upload(self):
+        self._reject_automatic_source_move_after_upload(False, False)
+
+    def test_reconciled_automatic_beta_rechecks_source_after_upload(self):
+        self._reject_automatic_source_move_after_upload(False, True)
+
+    def test_scheduled_nightly_rechecks_source_after_upload(self):
+        self._reject_automatic_source_move_after_upload(True, False)
+
+    def test_automatic_beta_rechecks_default_name_after_upload(self):
+        self._reject_automatic_source_move_after_upload(False, False, rename=True)
+
+    def test_manual_rc_preserves_permitted_historical_source(self):
+        self.start_run('rc', 100)
+        lifecycle.prepare(self.args)
+        plan = self.build_current()
+        self.advance_default()
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result['status'], 'published')
+        self.assertEqual(result['tag'], plan['tag'])
+        self.assertEqual(self.gh.refs[plan['tag']]['object']['sha'], SHA)
 
     def test_early_and_late_supersession_preserve_reservation_without_publication(self):
         plan = self.automatic_build()
@@ -1605,11 +2005,250 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
             with patch.object(
                 rc.subprocess,
                 "run",
-                return_value=subprocess.CompletedProcess([], 0, b"", b""),
+                return_value=subprocess.CompletedProcess(
+                    [],
+                    0,
+                    b'HTTP/2.0 201 Created\r\n\r\n{"id": 10, "name": "app.bin", "state": "uploaded", "size": 7}',
+                    b"",
+                ),
             ) as run:
-                rc.GitHub(REPO).upload("v1.2.3-beta.1", path)
-            self.assertEqual(run.call_args.args[0][1:3], ["release", "upload"])
+                rc.GitHub(REPO).upload("v1.2.3-beta.1", path, release_id=11)
+            self.assertEqual(run.call_args.args[0][1:3], ["api", "--hostname"])
 
+    def require_build_receipts(self, names):
+        self.policy["versioning"]["required_build_receipts"] = names
+        self.gh.source_policies[SHA] = copy.deepcopy(self.policy)
+        (self.root / ".release-policy.json").write_bytes(rc.json_bytes(self.policy))
+
+    def add_windows_package(self):
+        assets = Path(self.args.assets)
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            package = Path(directory)
+            (package / "windows.bin").write_bytes(b"synthetic Windows package")
+            receipt.create_receipt(lifecycle.PLAN, self.root / ".release-inputs.json",
+                                   package, package / "release-inputs-windows.json")
+            for path in package.iterdir():
+                (assets / path.name).write_bytes(path.read_bytes())
+
+    def test_partial_current_attempt_missing_platform_fails_before_publication(self):
+        self.require_build_receipts(["release-inputs-linux.json", "release-inputs-windows.json"])
+        lifecycle.prepare(self.args)
+        self.build_current()
+        self.add_windows_package()
+        self.fresh_attempt()
+        (self.root / "version").write_text("1.2.3\n")
+        self.args.assets = str(self.root / "attempt-2")
+        lifecycle.prepare(self.args)
+        self.build_current()
+        ledger = copy.deepcopy(self.gh.ledger)
+        with patch.object(rc, "verify_required_signatures") as signatures:
+            with self.assertRaisesRegex(ValueError, "missing=.*release-inputs-windows"):
+                lifecycle.publish_versioned(self.args)
+        signatures.assert_not_called()
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertFalse(rc.EVIDENCE.exists())
+
+    def test_complete_declared_attempt_two_rebuild_publishes(self):
+        self.require_build_receipts(["release-inputs-linux.json", "release-inputs-windows.json"])
+        lifecycle.prepare(self.args)
+        first_plan = self.build_current()
+        self.add_windows_package()
+        writes = copy.deepcopy(self.gh.ledger_writes)
+        self.fresh_attempt()
+        (self.root / "version").write_text("1.2.3\n")
+        self.args.assets = str(self.root / "attempt-2")
+        lifecycle.prepare(self.args)
+        self.assertEqual(self.gh.ledger_writes, writes)
+        self.assertEqual(self.build_current(), first_plan)
+        self.add_windows_package()
+        result = lifecycle.publish_versioned(self.args)
+        self.assertEqual(result["status"], "published")
+        manifest = json.loads(rc.EVIDENCE.read_bytes())
+        self.assertEqual(manifest["run_attempt"], 2)
+        self.assertEqual({r["name"] for r in manifest["build_receipts"]},
+                         {"release-inputs-linux.json", "release-inputs-windows.json"})
+
+    def test_unexpected_authenticated_package_receipt_blocks_publication(self):
+        self.require_build_receipts(["release-inputs-linux.json"])
+        lifecycle.prepare(self.args)
+        self.build_current()
+        self.add_windows_package()
+        ledger = copy.deepcopy(self.gh.ledger)
+        with self.assertRaisesRegex(ValueError, "unexpected=.*release-inputs-windows"):
+            lifecycle.publish_versioned(self.args)
+        self.assertEqual(self.gh.writes, [])
+        self.assertEqual(self.gh.ledger, ledger)
+        self.assertFalse(rc.EVIDENCE.exists())
+
+    def test_complete_receipt_names_do_not_authorize_a_previous_attempt(self):
+        self.require_build_receipts(["release-inputs-linux.json"])
+        self.test_partial_rerun_rejects_prior_attempt_package_before_publication()
+
+    def test_validation_receipt_cannot_satisfy_required_build_inventory(self):
+        policy = {"versioning": {"required_build_receipts": ["release-inputs-linux.json"]}}
+        packages = [{"name": "release-inputs-linux.json"}]
+        validation = [{"name": "release-inputs-fuzz.json"}]
+        receipt.verify_required_build_receipts(packages, policy)
+        with self.assertRaisesRegex(ValueError, "unexpected=.*release-inputs-fuzz"):
+            receipt.verify_required_build_receipts(packages + validation, policy)
+        with self.assertRaisesRegex(ValueError, "missing=.*release-inputs-linux"):
+            receipt.verify_required_build_receipts(validation, policy)
+
+    def test_historical_promotion_keeps_the_accepted_source_policy(self):
+        self.policy["versioning"]["promotion"] = "promote-bytes"
+        self.require_build_receipts(["release-inputs-linux.json"])
+        candidate, _, manifest = self.release_run("rc", 100)
+        raw = rc.EVIDENCE.read_bytes()
+        self.gh.jobs_by_run[100] = copy.deepcopy(self.gh.jobs)
+        self.start_run("stable", 101, candidate["tag"])
+        self.assertEqual(lifecycle.prepare(self.args)["build"], "false")
+        args = argparse.Namespace(repo=REPO, rc=candidate["tag"], run_id="101")
+        with patch.object(rc, "GitHub", return_value=self.gh), patch.object(
+            lifecycle, "verify_required_build_receipts",
+            side_effect=AssertionError("Historical promotion must not run the fresh publisher"),
+        ):
+            result = rc.promote(args)
+        release_id = next(k for k, v in self.gh.releases.items() if v["tag_name"] == result["tag"])
+        published = {x["name"]: self.gh.files[x["id"]] for x in self.gh.assets[release_id]}
+        self.assertEqual(published[rc.MANIFEST], raw)
+        self.assertEqual(manifest["source_policy"]["data"]["versioning"]["required_build_receipts"],
+                         ["release-inputs-linux.json"])
+
+
+    def test_create_response_loss_keeps_original_manifest_and_one_post(self):
+        lifecycle.prepare(self.args)
+        self.build_current()
+        before = copy.deepcopy(self.gh.__dict__)
+        with patch.object(lifecycle, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 9, 12, tzinfo=timezone.utc)
+            normal = lifecycle.publish_versioned(self.args)
+            expected = rc.EVIDENCE.read_bytes()
+            self.gh.__dict__ = copy.deepcopy(before)
+            reader = Mock()
+
+            def read(path):
+                if path.startswith("releases/"):
+                    return copy.deepcopy(self.gh.releases[int(path.split("/")[1])])
+                return self.gh.api(path)
+
+            reader.json.side_effect = read
+            reader.pages.side_effect = self.gh.pages
+
+            def lose_response(body):
+                release = self.gh.api("releases", "POST", body)
+                self.gh.releases[release["id"]].update(
+                    published_at=None, author={"id": 41898282}, assets=[],
+                    url=f"https://api.github.com/repos/{REPO}/releases/{release['id']}",
+                )
+                raise rc.AmbiguousCreate("response lost")
+
+            with (patch.object(self.gh, "create_release_once", side_effect=lose_response) as create,
+                  patch.object(rc, "CreateReadback", return_value=reader)):
+                recovered = lifecycle.publish_versioned(self.args)
+            create.assert_called_once()
+        self.assertEqual(recovered, normal)
+        self.assertEqual(rc.EVIDENCE.read_bytes(), expected)
+        self.assertEqual(sum(path == "releases" and method == "POST" for path, method, _ in self.gh.writes), 1)
+        self.assertEqual(sum(method == "PATCH" for _, method, _ in self.gh.writes), 1)
+        self.assertTrue(any(self.gh.assets.values()))
+        # A later call must still hit the consumed-floor guard, not this callback.
+        with self.assertRaisesRegex(rc.ReleaseError, "publication floor"):
+            lifecycle.publish_versioned(self.args)
+
+    def test_create_reconciliation_does_not_waive_uploaded_bytes(self):
+        lifecycle.prepare(self.args)
+        self.build_current()
+        self.gh.corrupt_upload = True
+        reader = Mock()
+        reader.json.side_effect = lambda path: (
+            copy.deepcopy(self.gh.releases[int(path.split('/')[1])])
+            if path.startswith('releases/') else self.gh.api(path))
+        reader.pages.side_effect = self.gh.pages
+
+        def lose_response(body):
+            created = self.gh.api('releases', 'POST', body)
+            self.gh.releases[created['id']].update(
+                published_at=None, author={'id': 41898282}, assets=[],
+                url=f"https://api.github.com/repos/{REPO}/releases/{created['id']}",
+            )
+            raise rc.AmbiguousCreate('response lost')
+
+        with (patch.object(self.gh, 'create_release_once', side_effect=lose_response) as create,
+              patch.object(rc, 'CreateReadback', return_value=reader),
+              self.assertRaisesRegex(rc.ReleaseError, "^Uploaded bytes differ; draft left unpublished$")):
+            lifecycle.publish_versioned(self.args)
+        create.assert_called_once()
+        self.assertFalse(any(method == "PATCH" for _, method, _ in self.gh.writes))
+
+
+    def _reject_tag_move_after_upload(self, recover):
+        lifecycle.prepare(self.args)
+        plan = self.build_current()
+        upload = self.gh.upload
+        reader = Mock()
+        reader.json.side_effect = lambda path: (
+            copy.deepcopy(self.gh.releases[int(path.split('/')[1])])
+            if path.startswith('releases/') else self.gh.api(path))
+        reader.pages.side_effect = self.gh.pages
+
+        def create(body):
+            result = self.gh.api('releases', 'POST', body)
+            if recover:
+                self.gh.releases[result['id']].update(
+                    published_at=None, author={'id': 41898282}, assets=[],
+                    url=f"https://api.github.com/repos/{REPO}/releases/{result['id']}",
+                )
+                raise rc.AmbiguousCreate('response lost')
+            return result
+
+        def move_tag(*args, **kwargs):
+            result = upload(*args, **kwargs)
+            self.gh.refs[plan['tag']]['object']['sha'] = 'b' * 40
+            return result
+
+        with (patch.object(self.gh, 'create_release_once', side_effect=create),
+              patch.object(self.gh, 'upload', side_effect=move_tag),
+              patch.object(rc, 'CreateReadback', return_value=reader),
+              self.assertRaisesRegex(rc.ReleaseError, 'Tag moved before publication')):
+            lifecycle.publish_versioned(self.args)
+        draft = next(r for r in self.gh.releases.values() if r['tag_name'] == plan['tag'])
+        self.assertTrue(draft['draft'])
+        self.assertTrue(self.gh.assets[draft['id']])
+        self.assertFalse(any(method == 'PATCH' for _, method, _ in self.gh.writes))
+
+    def test_ordinary_publish_rechecks_tag_after_verified_uploads(self):
+        self._reject_tag_move_after_upload(False)
+
+    def test_reconciled_publish_rechecks_tag_after_verified_uploads(self):
+        self._reject_tag_move_after_upload(True)
+
+    def test_create_reconciliation_rejects_changed_default_branch(self):
+        lifecycle.prepare(self.args)
+        plan = self.build_current()
+        reader = Mock()
+        reader.json.side_effect = lambda path: (
+            copy.deepcopy(self.gh.releases[int(path.split('/')[1])])
+            if path.startswith('releases/') else self.gh.api(path))
+        reader.pages.side_effect = self.gh.pages
+
+        def lose_response(body):
+            result = self.gh.api('releases', 'POST', body)
+            self.gh.releases[result['id']].update(
+                published_at=None, author={'id': 41898282}, assets=[],
+                url=f"https://api.github.com/repos/{REPO}/releases/{result['id']}",
+            )
+            self.gh.info['default_branch'] = 'other'
+            raise rc.AmbiguousCreate('response lost')
+
+        with (patch.object(self.gh, 'create_release_once', side_effect=lose_response),
+              patch.object(rc, 'CreateReadback', return_value=reader),
+              self.assertRaisesRegex(rc.ReleaseError, 'Create readback default branch changed')):
+            lifecycle.publish_versioned(self.args)
+        draft = next(r for r in self.gh.releases.values() if r['tag_name'] == plan['tag'])
+        self.assertTrue(draft['draft'])
+        self.assertFalse(self.gh.assets.get(draft['id']))
+        self.assertFalse(any(method == 'PATCH' for _, method, _ in self.gh.writes))
 
 class PreparationTests(unittest.TestCase):
     def test_version_order_and_explicit_breaking_intent(self):

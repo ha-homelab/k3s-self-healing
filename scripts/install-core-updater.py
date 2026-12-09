@@ -213,11 +213,6 @@ def render(args, cluster, configmap, root=ROOT, credential_checksum=None):
             pod['nodeSelector']['kubernetes.io/hostname'] = cluster['node']
             next(volume for volume in pod['volumes'] if volume['name'] == 'config')['persistentVolumeClaim']['claimName'] = cluster['pvc']
             runtime = pod['containers'][0]
-            for env in runtime['env']:
-                if env['name'] == 'HA_URL':
-                    env['value'] = f'http://{args.ha_service}.{args.namespace}.svc.cluster.local:8123'
-                elif env['name'] == 'MQTT_HOST':
-                    env['value'] = f'{args.mqtt_service}.{args.namespace}.svc.cluster.local'
             if cluster['subpath']:
                 next(mount for mount in runtime['volumeMounts'] if mount['name'] == 'config')['subPath'] = cluster['subpath']
         elif item['kind'] == 'NetworkPolicy' and item['metadata']['name'] == NAME:
@@ -231,13 +226,30 @@ def render(args, cluster, configmap, root=ROOT, credential_checksum=None):
             spec['egress'][3]['to'] = [{'podSelector': {'matchLabels': cluster['mqtt_selector']}}]
             if cluster['mqtt_ip'] != 'None':
                 spec['egress'][3]['to'].append({'ipBlock': {'cidr': host_cidr(cluster['mqtt_ip'])}})
+            budget = json.loads(configmap['data'].get('settings.json', '{}')).get('recorder_budget', {})
+            if budget.get('enabled') is True:
+                destination = ipaddress.ip_network(budget.get('database_ipv4_cidr', ''), strict=True)
+                port = budget.get('database_port', 3306)
+                if (destination.version != 4 or destination.prefixlen != 32
+                        or type(port) is not int or not 1 <= port <= 65535):
+                    raise ValueError('Recorder egress requires one IPv4 host /32 and a valid port')
+                spec['egress'].insert(-1, {
+                    'to': [{'ipBlock': {'cidr': str(destination)}}],
+                    'ports': [{'protocol': 'TCP', 'port': port}],
+                })
     return [configmap, *objects]
 
 
-def cluster_settings(settings, namespace, cluster):
-    """Jobs and the controller must inspect the same namespace/config volume."""
-    for key, expected in {'namespace': namespace, 'config_pvc': cluster['pvc'],
-                          'config_subpath': cluster['subpath']}.items():
+def cluster_settings(settings, args, cluster):
+    """Keep runtime settings consistent with discovered storage and services."""
+    expected_settings = {
+        'namespace': args.namespace,
+        'config_pvc': cluster['pvc'],
+        'config_subpath': cluster['subpath'],
+        'ha_url': f'http://{args.ha_service}.{args.namespace}.svc.cluster.local:8123',
+        'mqtt_host': f'{args.mqtt_service}.{args.namespace}.svc.cluster.local',
+    }
+    for key, expected in expected_settings.items():
         if key in settings and settings[key] != expected:
             raise ValueError(f'Settings {key} conflicts with the discovered deployment; review the override')
         settings[key] = expected
@@ -250,7 +262,8 @@ def main():
     parser.add_argument('--settings-file', type=Path, required=True, help='Non-secret updater settings JSON')
     parser.add_argument('--credentials-file', type=Path, help='Private JSON with all five credential values; omit to preserve the existing Secret')
     parser.add_argument('--namespace', default='homeassistant')
-    parser.add_argument('--ha-statefulset', default='home-assistant')
+    parser.add_argument('--ha-statefulset', default='home-assistant', choices=['home-assistant'],
+                        help='The worker currently supports only the home-assistant StatefulSet/release')
     parser.add_argument('--ha-service', default='home-assistant')
     parser.add_argument('--mqtt-service', default='mosquitto')
     parser.add_argument('--config-pvc', help='Default: discover current HA /config PVC')
@@ -271,7 +284,7 @@ def main():
         if secret is None:
             kube.require_secret(NAME + '-credentials', CREDENTIAL_KEYS)
         cluster = discover(kube, args)
-        configmap = code_configmap(cluster_settings(settings, args.namespace, cluster), args.namespace)
+        configmap = code_configmap(cluster_settings(settings, args, cluster), args.namespace)
         if secret:
             credential_checksum = hashlib.sha256(json.dumps(secret['data'], sort_keys=True).encode()).hexdigest()
         else:

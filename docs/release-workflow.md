@@ -11,13 +11,27 @@ gate. Unknown files, incomplete history, code, workflows and lockfile changes ru
 full validation.
 
 The optional `change_scope` policy provides exact `documentation_paths`, exact
-`required_paths` for documentation used as a build input, and
+`required_paths` for documentation used as a build or release-contract input, and
 `always_validate_workflows` for independently required checks. Documentation paths
 cannot exempt source, tests, fixtures, build configuration or dependencies.
-Manual dispatch, scheduled runs and release qualification remain full. Only with
-explicit `change_scope` opt-in does a documentation-only push stop before release
-preparation, version allocation, artifact builds or publication. This does not
-change the configured nightly policy.
+Documentation-only skipping applies to PR and merge-queue Quality checks only.
+Main pushes, manual dispatch, scheduled runs and release qualification remain
+full, including required security and release-contract checks. This preserves
+current-source release guarantees and the configured nightly policy.
+
+### Updating documentation-only CI routing
+
+The `toolkit_revision` in `.release-policy.json` records the historical imported
+release stack; it does not select the generator used for a later update. Keep
+existing action pins and release implementation when changing this routing.
+Follow the [shared CI Toolkit regeneration guide](https://github.com/victron-venus/venus-os-ci-toolkit/blob/main/docs/CHANGE_SCOPE.md#regenerate-documentation-scope-safely)
+from this repository's root. It defines the supported pinned generator, required
+clean-checkout checks, and scope-only update and verification commands.
+
+Review the resulting diff and run the workflow contract tests. The local
+`test_ci_release_scope_contract.py` test rejects any release entry point that
+stops requiring full validation. Custom validator additions still need an
+explicit graph review; this narrow command does not add new validators.
 
 ## Local checks
 
@@ -113,8 +127,8 @@ and PyPI publication use verified stable assets as a separate explicit operation
 
 ## Project limits and rollout requirements
 
-- The original deterministic source archive and companion SHA-256 file are retained. Publication inventory, privacy checks, imported HA source integrity and all existing source/runtime checks remain required.
-- SOURCE_VERSION identifies the portable source collection; independently versioned Helm chart, upstream HA releases and imported-source locks are preserved.
+- The original deterministic source archive and companion SHA-256 file are retained. Publication inventory, privacy checks and source/runtime checks remain required for all checked-in source, including the locally maintained HA packages and tests.
+- SOURCE_VERSION identifies the portable source collection; independently versioned Helm chart and upstream HA releases are preserved.
 - Only a verified frozen SOURCE_VERSION overlay may differ from the committed snapshot. Ordinary local packaging still requires an entirely clean commit. No restore, cluster mutation, deployment or physical acceptance is performed.
 
 For public repositories, merge and verify the workflows before enabling the
@@ -144,3 +158,26 @@ References: [GitHub schedules](https://docs.github.com/en/actions/reference/work
 Run `python3 scripts/release.py prepare-version --pr` from the clean default-branch HEAD. The command refreshes tags and opens a PR with synchronized owned version fields. An existing unreleased base is retained; use `--bump minor`, `--bump major`, or `--version X.Y.Z` for explicit intent. See [version plans](VERSIONING.md) for build overlays, the dedicated allocation ledger and recovery.
 
 A local candidate package also needs the saved `.release-plan.json` at its exact source commit. Restore the `version_plan` object from the published `release-manifest.json` into a disposable checkout before `release.py package`; do not invent a tag or native counter locally. Ordinary development builds can use the project's native build command and explicitly local version identity.
+
+The local `validate.yml` runtime input is a repository-specific adapter. Keep its
+`run-home-assistant-runtime` binding and workflow contract test when regenerating:
+only proven documentation-only PR and merge-queue changes skip the two Home
+Assistant runtime suites.
+Source, documentation, publication-inventory and secret checks still run; missing
+or uncertain scope and full release qualification run the runtime suites.
+
+### Verify a documentation-only run
+
+For a pull request that changes only ordinary documentation (not release notes or
+other declared build inputs), open its **Quality gate** run and verify:
+
+1. **Change scope** reports `run=false` and `reason=documentation-only`.
+2. **check-0 / source** succeeds, including the documentation, publication
+   inventory and secret checks. CodeQL, CI configuration contracts and the
+   final **CI gate** must also succeed.
+3. **check-0 / home-assistant** is skipped; no Home Assistant runtime container
+   should be started by that job.
+
+A source change, unknown classification or full release qualification must run
+both Home Assistant runtime checks. Main-push qualification remains full even
+when the merged change only updates documentation.
