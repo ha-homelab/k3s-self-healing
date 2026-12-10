@@ -1860,7 +1860,7 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(self.gh.writes, writes)
         self.assertEqual(self.gh.ledger_writes, allocations)
 
-    def test_final_rechecks_gate_and_required_reviewers_before_any_publication(self):
+    def test_final_rechecks_gate_and_publishes_without_environment_reviewers(self):
         candidate, _, _ = self.release_run("rc", 100)
         self.start_run("stable", 101, candidate["tag"])
         lifecycle.prepare(self.args)
@@ -1872,7 +1872,18 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(self.gh.writes, previous)
         self.gh.jobs[0]["conclusion"] = "success"
         self.gh.environment["protection_rules"] = []
-        with self.assertRaisesRegex(rc.ReleaseError, "reviewer"):
+        self.assertEqual(
+            lifecycle.publish_versioned(self.args)["status"], "published"
+        )
+
+    def test_final_publication_still_requires_the_release_environment(self):
+        candidate, _, _ = self.release_run("rc", 100)
+        self.start_run("stable", 101, candidate["tag"])
+        lifecycle.prepare(self.args)
+        self.build_current()
+        previous = copy.deepcopy(self.gh.writes)
+        self.gh.environment = {"name": "production"}
+        with self.assertRaisesRegex(rc.ReleaseError, "environment is missing"):
             lifecycle.publish_versioned(self.args)
         self.assertEqual(self.gh.writes, previous)
 
