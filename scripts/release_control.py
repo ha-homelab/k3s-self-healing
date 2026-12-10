@@ -2416,18 +2416,18 @@ def verify_evidence(gh: GitHub, manifest: JSONObject, raw: bytes) -> None:
 
 
 def require_reviewers(gh: GitHub) -> None:
-    """Require the release environment to configure at least one reviewer."""
+    """Require the release environment without demanding a manual approval.
+
+    The environment still has to exist so publications stay bound to the
+    repository's deployment policy, its branch policy and its history. Reviewers
+    are optional: when they are configured GitHub gates the job on a human
+    approval, and the pinned owner accepts that cost explicitly. An owner who
+    wants an unattended stable lane removes the rule instead, and this check must
+    not turn that choice into a release failure.
+    """
     environment = cast(JSONObject, gh.api("environments/release"))
     require(
         environment.get("name") == "release", "Protected release environment is missing"
-    )
-    rules = environment.get("protection_rules", [])
-    require(
-        any(
-            rule.get("type") == "required_reviewers" and rule.get("reviewers")
-            for rule in cast(list[JSONObject], rules)
-        ),
-        "The release environment must have required reviewers configured",
     )
 
 

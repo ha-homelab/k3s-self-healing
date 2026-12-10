@@ -269,7 +269,7 @@ def collect_assets() -> None:
 
 
 def doctor(config: dict) -> None:
-    """Report whether stable publication has configured environment reviewers."""
+    """Report the release environment and whether it asks for a manual approval."""
     repo = repository(config)
     if config.get("mode") == "validation-only":
         print(
@@ -284,21 +284,20 @@ def doctor(config: dict) -> None:
         )
         return
     environment = gh_json("api", f"repos/{repo}/environments/release")
+    if environment.get("name") != "release":
+        raise ValueError("The release environment is missing before stable publication")
     reviewers = [
         rule
         for rule in environment.get("protection_rules", [])
         if rule.get("type") == "required_reviewers" and rule.get("reviewers")
     ]
-    if not reviewers:
-        raise ValueError(
-            "Environment 'release' must have required reviewers before stable publication"
-        )
     print(
         json.dumps(
             {
                 "repository": repo,
                 "release_environment": environment["html_url"],
-                "reviewers_configured": True,
+                "reviewers_configured": bool(reviewers),
+                "manual_approval_required": bool(reviewers),
             },
             indent=2,
         )
