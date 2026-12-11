@@ -112,6 +112,32 @@ REVIEWED_PROFILES['2026.12.0'] = {'files': {'components/backup/__init__.py': '44
  'source_sha256': '70663a25d7449756b0601c21bf991cfab55608c75ec528f5fde2852d0a949916',
  'dependencies': {'securetar': '2026.10.0', 'py-synologydsm-api': '2.12.2'}}
 
+# Exact stable reviewed for 2026.12.2: only backup models/util changed versus
+# 2026.12.0, additively accepting the newer Supervisor "apps/local" folder
+# name and its apps_local archive. Dependencies unchanged from 2026.12.0.
+REVIEWED_PROFILES['2026.12.2'] = {'files': {'components/backup/__init__.py': '448e43402b2a5a1e9403b1b905ea3d10685d396e3584d289f7f9a4b41220200a',
+           'components/backup/agent.py': 'e7dc56534bf98b1bb29186f865eca4eef41501cfc913f83a72e9d0228f811949',
+           'components/backup/backup.py': '1848ccdac965db2c7af52615552136d16c3bc5bd73bafcd40520fda9b6c63a07',
+           'components/backup/config.py': '78bece55f8f54d744ec571458613f14fa24894051a27500ff8d02578f6e0d140',
+           'components/backup/config_flow.py': '255ea0aaba541e434913e2efb57967f1b5d8c0aa4c17859c1c243990505a68d1',
+           'components/backup/const.py': 'b9fef279d016c74055a399993aef05d903e0278bef2445e01beeee9f28b61c36',
+           'components/backup/coordinator.py': '51601f3d35e8e74ac00ead84dff4c808084ec08a44406bcf8febf14f8db093fa',
+           'components/backup/diagnostics.py': '5cbff853f89a030053fb1f3486d1626ef2454edb6119759363fb7cd55530696e',
+           'components/backup/entity.py': '06a60d482d4aea202f8ec50de6a3964873037147fcba330a37083aca28ecd6bb',
+           'components/backup/event.py': 'b582d78ab12a3151866eddac71f3ba092497ea41046059052a97ef8b363f34b5',
+           'components/backup/http.py': 'e8ecec4e91875b5a153ed4d3fd1f7a50784db02292af02e38021a2b039a6da6f',
+           'components/backup/manager.py': '69fbad8ad835057ea90baa9028c472ed74db3a2c3d43a250a1729065ebf255f8',
+           'components/backup/models.py': '235728e5d1ee3607144d6c86df2e33cd758f24a73f0dcbd8a523b0b69626906c',
+           'components/backup/onboarding.py': 'b1e32c0354da1ca3f60a15ea99e985ba84323380397739a86bf3aacd18926d43',
+           'components/backup/sensor.py': '28a854d220381651dbc6c21050fb14423b8bbb2264d9800e8537f35e8776c494',
+           'components/backup/services.py': '28c5cc35d81dfb2f54b694b8cb3764ff044a5d40d976182d6c1534863e98528b',
+           'components/backup/store.py': '132725e628f450a9aa33edd7d1168b61d2a16fbf6f36781f7e52e9dfa609f94a',
+           'components/backup/util.py': '5145f2724c4e7b89e47028786b85ba28cb242e2ccedd8d929f3d2f634acf9a21',
+           'components/backup/websocket.py': 'ba635918923252e8c55bc39a08e97d34375671a2df5b0094c9b90ec456c6509d',
+           'components/synology_dsm/backup.py': '46fd99724b5bd9ea98e5d1d9dc418d1284cb3f590c017b7642bb0e6f6dd0fcea'},
+ 'source_sha256': '1a30d817805f726f707c807d8caeb0fbe1d20bd8266df5f7f9d332c3b43633bc',
+ 'dependencies': {'securetar': '2026.10.0', 'py-synologydsm-api': '2.12.2'}}
+
 def source_digest(fingerprints):
     """Canonical package fingerprint, including the module inventory."""
     return hashlib.sha256(json.dumps(
