@@ -6,6 +6,8 @@ not run on pull requests, pushes, beta releases, scheduled nightlies or stable
 promotion. Existing unit tests and fixed regression cases keep their usual
 schedule.
 
+Explore the [illustrated release process and verified rollout results](https://github.com/victron-venus/venus-os-ci-toolkit/blob/main/docs/rc-fuzzing-results.md), with SVG diagrams and links to the accepted RC reports.
+
 ## Adoption
 
 Add meaningful targets that call production parsing, validation or transformation
@@ -35,6 +37,59 @@ CI rejects a wrapper, runtime or policy pin mismatch. Dependency-update tooling
 must update these references atomically; a standalone workflow digest update
 is not sufficient.
 
+### Standalone candidate assessment
+
+Repositories with a validation-only policy or a custom publisher can run the
+same bounded engine without adopting the toolkit's versioning or publication
+system. Add a reviewed manifest and targets, then a thin caller like this (replace
+both placeholders with the same reviewed 40-character toolkit commit):
+
+```yaml
+name: RC fuzz assessment
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [rc]
+        default: rc
+        required: true
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    if: ${{ github.event.repository.private == false && github.event_name == 'workflow_dispatch' && github.event.inputs.channel == 'rc' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/fuzz.yml@FULL_REVIEWED_TOOLKIT_COMMIT_SHA
+    with:
+      toolkit-ref: FULL_REVIEWED_TOOLKIT_COMMIT_SHA
+      evidence-mode: candidate
+```
+
+Save the caller as `.github/workflows/fuzz-candidate.yml`. After review and
+merge, request a candidate assessment explicitly:
+
+```sh
+gh workflow run fuzz-candidate.yml --repo OWNER/REPOSITORY --ref main -f channel=rc
+```
+
+Use the repository's actual default branch in place of `main` when different.
+
+The default evidence mode remains `release`, which requires the frozen
+`release-plan-artifact`. Candidate mode rejects a supplied release plan and does
+not stage release assets, create tags, publish packages, or change existing
+device, signing, and acceptance gates. It retains `fuzz-candidate-<attempt>` for
+90 days and diagnostics for 30 days. The report binds the exact source commit,
+manifest, run and attempt, along with actual engine execution counts. Candidate
+reports use schema 3 and `evidence_mode: candidate`; release verifiers reject
+them, including older verifiers that accept only schemas 1 and 2. Passing this
+assessment is not proof that an application or firmware release was accepted.
+
+Use this caller only for explicitly requested release-candidate assessments.
+It has no push, pull-request, schedule, or beta trigger. Deterministic seed
+replay can still run in ordinary CI. The reusable workflow and engine both
+enforce the public/default-branch/RC boundary. Do not migrate a validation-only
+project to synthetic releases solely to enable fuzzing.
+
 Example manifest:
 
 ```json
@@ -59,8 +114,12 @@ Example manifest:
 manifests must select an explicit installed compiler, such as `clang-18`, and
 build host-only targets with libFuzzer and address/undefined sanitizers. `setup` contains
 reviewed argument arrays for dependency installation and compilation, never shell
-fragments. Pin dependencies; for Python use a dedicated `.fuzz-venv` and a
-hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
+fragments. Every argument must be a single literal token: whitespace, control
+characters, `;`, `&`, `|`, `<`, `>`, backtick, backslash and `#` are rejected before
+launch, so quote nothing and inline no shell program. Quotes, braces, `$` and the
+regex characters anchored Go selectors need (`-run=^$`, `-fuzz=^FuzzParse$`) stay
+literal and are passed through unchanged. Pin dependencies; for Python use a
+dedicated `.fuzz-venv` and a hash-locked requirements file. Rust targets should build with pinned cargo-fuzz
 and `nightly-2026-10-12`, then execute the compiled libFuzzer binary directly.
 
 JVM targets use Temurin JDK 17 and the `libfuzzer` engine with the official
@@ -166,7 +225,10 @@ Dependency builds may access the network. Each target executes with the runner's
 unprivileged UID/GID in a new Linux network namespace, with no access to a real
 broker, Cerbo or actuator. Only toolchain environment variables are forwarded.
 This is network isolation, not a sandbox for malicious source code: adoption
-still requires review of the source, dependencies and commands.
+still requires review of the source, dependencies and commands. Execution counts
+and instrumentation records detect accidental empty or uninstrumented runs of
+that reviewed code. They are not independent attestation against a malicious
+harness that prints fabricated engine output or rewrites its own evidence.
 
 Go uses two fuzz workers and a 1536 MiB runtime memory target; libFuzzer/Atheris
 uses a 2048 MiB RSS limit and a 10-second per-input timeout. Go's memory target is
@@ -184,7 +246,13 @@ artifact storage. The preflight cannot qualify an RC.
 Every RC attempt saves `fuzz-diagnostics-<attempt>` for 30 days with setup logs,
 target logs, preflight evidence, copied/mutated seed corpora and failure inputs.
 Go diagnostics also copy the generated `$GOCACHE/fuzz` subtree, separately from
-the build cache and source `testdata/fuzz` regressions. Each generated-corpus
+the build cache and source `testdata/fuzz` regressions. Source regressions retain
+package-relative paths under `go-regressions/`, with one 10,000-file / 64-MiB
+budget across all packages per target. `go-regressions.json` and the target's
+`go_regressions` report field record retained files, bytes and truncation. Collection skips symlinks, the diagnostics output,
+Git metadata and vendored/npm dependencies; unreadable directories fail closed.
+The target name `preflight` is reserved for internal replay evidence.
+Each generated-corpus
 snapshot is limited to 10,000 files / 64 MiB; the report explicitly records
 truncation. These snapshots may include earlier targets from the same job, so
 the limit can omit inputs generated by later targets. The reported file and
@@ -213,8 +281,12 @@ their separate final-build acceptance rules; fuzzing does not waive those rules.
 
 On failure, download diagnostics, reproduce the smallest input against the same
 source, fix the production bug and commit a regression seed/test. Publish a new
-RC from the fixed source. If retrying an infrastructure failure, rerun all jobs
-so the report and release evidence refer to one coherent attempt.
+RC from the fixed source. Before publication starts, an infrastructure retry may
+use **Re-run all jobs** only when the allocator and release policy permit reuse of
+that reservation. Recreate the report and all required packages in one attempt.
+After publication starts, or its result is partial or uncertain, inspect existing
+tags, releases and assets before a policy-authorized new run. Never reset the
+ledger or overwrite published assets. See the [publication-phase retry rules](VERSIONING.md#package-identity-across-reruns).
 
 Successful generated corpora are retained for inspection, not automatically
 restored into later RCs. Review and minimize useful inputs offline with the
@@ -232,3 +304,46 @@ README badges should state the actual scope, for example:
 This is a capability badge, not a passing-status badge. Link the repository's
 documentation to its real release runs and reports. Never use an "OSS-Fuzz
 integrated" or passing badge without corresponding enrollment or test evidence.
+
+### Require the complete package receipt set before publication
+
+Current-attempt naming and a valid receipt for every downloaded file do not prove
+that every intended platform was downloaded. A failed-job-only retry can produce
+one valid current-attempt package while other platforms exist only in an older
+attempt. The source-bound release policy can require the exact package receipt
+inventory:
+
+```json
+{
+  "versioning": {
+    "required_build_receipts": [
+      "release-inputs-linux.json",
+      "release-inputs-windows.json",
+      "release-inputs-signature.json"
+    ]
+  }
+}
+```
+
+Set this list from the repository's actual producers. Include the signature-stage
+receipt only when that producer is part of the release. Names must be unique,
+nonempty ASCII `release-inputs-*.json` basenames. The list is exact: missing,
+unexpected and duplicate authenticated package receipts stop fresh publication
+before its signature validation, manifest, reservation consumption or public
+writes. RC `release-inputs-fuzz.json` is separate validation evidence and must not
+appear in this list.
+
+Receipt identity and content checks still run first. The complete receipt-name
+set does not excuse stale attempts or prove that a producer packaged every file
+it should: declared artifact metadata and producer-specific checks still apply.
+The low-level receipt verifier remains suitable for pre-signing preparation,
+where the signature receipt does not exist yet. Historical RC byte promotion
+keeps the accepted source policy and existing validation; this option governs
+fresh publication. Policies without this optional field retain their existing
+behavior. The toolkit's own policy requires its sole package receipt.
+
+Configure this field together with the matching policy parser and publisher
+update. An older parser may reject the new field, and a publisher without the
+inventory guard must not be presented as enforcing it. No release is dispatched
+by adding the contract. Use a complete attempt only as permitted by the
+[allocator and publication-phase retry rules](VERSIONING.md#package-identity-across-reruns).

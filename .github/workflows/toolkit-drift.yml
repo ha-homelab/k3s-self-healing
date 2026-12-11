@@ -1,0 +1,44 @@
+# Canonical consumer vendor drift check.
+#
+# This file is `workflow_call` only. Copy it into the consumer's
+# `.github/workflows/` and call it from a declared consumer workflow; GitHub does
+# not run it on its own. It reads `versioning.toolkit_revision` from
+# `.release-policy.json`, checks out that exact toolkit commit and runs the
+# pinned renderer's `--vendored-check --check`. Adoption steps are in
+# ../CONSUMER_GUIDE.md.
+name: Toolkit vendor drift
+on:
+  workflow_call: {}
+permissions:
+  contents: read
+jobs:
+  release-distribution:
+    name: Vendored release files match the recorded toolkit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the recorded toolkit revision
+        id: revision
+        run: |
+          revision=$(python3 -c 'import json; print(json.load(open(".release-policy.json"))["versioning"]["toolkit_revision"])')
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: victron-venus/venus-os-ci-toolkit
+          ref: ${{ steps.revision.outputs.revision }}
+          path: .toolkit
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the renderer's locked YAML dependencies
+        run: "python3 -m pip install --require-hashes --only-binary=:all: -r .toolkit/.github/requirements-generator.txt -r .toolkit/.github/requirements-workflow-contracts.txt"
+      - name: Compare the vendored files with the recorded toolkit revision
+        run: python3 .toolkit/scripts/install_release.py "$GITHUB_WORKSPACE" --vendored-check --check
