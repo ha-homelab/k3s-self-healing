@@ -218,7 +218,8 @@ def validate_merge_resume(approval, mode):
             or approval.get('preflight_job') != 'ha-core-preflight-' + approval.get('candidate_id', '')[:12]
             or not approval.get('approved_at')
             or not approval.get('proposal_sha')
-            or not (approval.get('last_error', '') or approval.get('merge_wait_error', '')).startswith('Core PR merge was not confirmed')):
+            or not ((approval.get('last_error', '') or '').startswith('Core PR merge was not confirmed')
+                    or (approval.get('merge_wait_error', '') or '').startswith('Core PR merge was not confirmed'))):
         raise RuntimeError('This attempt cannot resume a confirmed merge')
 
 

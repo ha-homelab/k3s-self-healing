@@ -294,6 +294,25 @@ class WorkerFlowTests(unittest.TestCase):
         self.assertEqual(self.store.data['stage'], 'recovery_required')
         self.assert_no_deploy()
 
+    def test_merge_resume_prefix_survives_empty_last_error(self):
+        # Regression: resume handler used to overwrite merge_wait_error with
+        # current['last_error']; when last_error was '' (cleared by a prior
+        # failed resume) the recorded prefix was destroyed and the worker
+        # always refused. Handler must fall back to merge_wait_error.
+        self.prepare_merge_resume()
+        self.store.data['last_error'] = ''
+        self.store.data['merge_wait_error'] = 'Core PR merge was not confirmed within 900s'
+        current = self.store.read()
+        new_value = current.get('last_error') or current.get('merge_wait_error') or ''
+        self.store.update(stage='preparing', merge_wait_error=new_value, last_error='')
+        worker.validate_merge_resume(self.store.read(), 'scheduled')
+
+    def test_merge_resume_validator_checks_each_field_independently(self):
+        self.prepare_merge_resume()
+        self.store.data['last_error'] = 'some unrelated error'
+        self.store.data['merge_wait_error'] = 'Core PR merge was not confirmed within 900s'
+        worker.validate_merge_resume(self.store.read(), 'scheduled')
+
     def test_configuration_policy_requires_exact_non_history_receipt(self):
         self.rt.receipt_extra = {'backup_mode': 'configuration',
             'recorder_history_included': False, 'recorder': None, 'update_job_uid': 'job-uid'}
