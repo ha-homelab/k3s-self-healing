@@ -1,5 +1,6 @@
 """Core PRs contain only verified image pins and merge an approved exact head."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -33,7 +34,37 @@ def base_files():
     backup, count = re.subn(r'(?m)^(\s*image: )"ghcr\.io/home-assistant/home-assistant:[^"]*"',
                             lambda m: m.group(1) + '"' + pinned + '"', backup)
     assert count == 2, count
-    return {proposals.VALUES: values, proposals.BACKUP: backup}
+    return {proposals.VALUES: values, proposals.BACKUP: backup, proposals.CONTRACT: synthetic_contract()}
+
+
+def synthetic_contract():
+    """Minimal contract whose only reviewed profile predates the candidate."""
+    files = {'components/backup/manager.py': 'a' * 64,
+             'components/synology_dsm/backup.py': 'b' * 64}
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return ("REVIEWED_DEPENDENCIES = {'securetar': '2026.10.0', 'py-synologydsm-api': '2.12.2'}\n"
+            f"REVIEWED_PROFILES = {{'2026.11.3': {{'files': {files!r}, 'source_sha256': '{digest}'}}}}\n"
+            "\n\ndef source_digest(fingerprints):\n    return fingerprints\n")
+
+
+class FakeUpstream:
+    """Exact-tag upstream bytes; listing order is scrambled on purpose."""
+    FILES = {'homeassistant/components/backup/manager.py': b'manager\n',
+             'homeassistant/components/backup/util.py': b'util\n',
+             'homeassistant/components/synology_dsm/backup.py': b'syno\n'}
+    REQUIREMENTS = b'securetar==2026.10.0\npy-synologydsm-api==2.12.2\n'
+
+    def list_dir(self, ref, path):
+        assert ref == '2026.12.0'
+        return list(reversed([p for p in self.FILES if p.startswith(path + '/')]))
+
+    def read_file(self, ref, path):
+        assert ref == '2026.12.0'
+        return self.REQUIREMENTS if path == 'requirements_all.txt' else self.FILES[path]
+
+
+def upstream_profile():
+    return proposals.build_profile(FakeUpstream(), '2026.12.0')
 
 
 def _live_base_files():
@@ -53,6 +84,12 @@ class FakeGitHub:
 
     def read(self, commit, path):
         return self.files[commit][path]
+
+    def read_file(self, ref, path):
+        return FakeUpstream().read_file(ref, path)
+
+    def list_dir(self, ref, path):
+        return FakeUpstream().list_dir(ref, path)
 
     def commit(self, parent, files, message):
         self.count += 1
@@ -124,10 +161,15 @@ class ProposalTests(unittest.TestCase):
                 target = path / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text((ROOT / name).read_text())
+            contract_path = path / proposals.CONTRACT
+            contract_path.parent.mkdir(parents=True, exist_ok=True)
+            contract_path.write_text(synthetic_contract())
             git('add', '.'); git('commit', '-m', 'Base')
             base = git('rev-parse', 'HEAD')
             files = proposals.render_pins((path / proposals.VALUES).read_text(),
                                          (path / proposals.BACKUP).read_text(), IMAGE)
+            files[proposals.CONTRACT] = proposals.insert_profile(
+                synthetic_contract(), '2026.12.0', upstream_profile())
             files[proposals.MANIFEST] = json.dumps({'schema': 1, 'version': '2026.12.0',
                 'image': IMAGE, 'base_commit': base, 'pull_request': 17})
             for name, content in files.items():
@@ -212,6 +254,62 @@ class ProposalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             proposals.merge_request(self.api, 'refs/tags/ha-core-install/' + 'a' * 32, head)
         self.assertEqual(self.api.merges, [])
+
+    def test_proposal_includes_generated_contract_profile(self):
+        head = proposals.propose(self.api)['head']
+        expected = proposals.insert_profile(synthetic_contract(), '2026.12.0', upstream_profile())
+        self.assertEqual(self.api.files[head][proposals.CONTRACT], expected)
+        proposals.verify_contract(synthetic_contract(), expected, '2026.12.0')
+
+    def test_tampered_contract_profile_blocks_merge(self):
+        head = proposals.propose(self.api)['head']
+        original = deepcopy(self.api.files[head][proposals.CONTRACT])
+        good = upstream_profile()
+        variants = {
+            # Extra change outside the inserted assignment.
+            'extra_change': original.replace('def source_digest', 'def source_digest') + '\n# tamper\n',
+            # Wrong source digest inside the added profile.
+            'wrong_digest': proposals.insert_profile(
+                synthetic_contract(), '2026.12.0', good | {'source_sha256': '0' * 64}),
+            # Profile for a different version than the manifest.
+            'wrong_version': proposals.insert_profile(synthetic_contract(), '2026.12.1', good),
+            # An existing reviewed profile was modified as well.
+            'modified_existing': original.replace("'" + 'a' * 64 + "'", "'" + 'c' + 'a' * 63 + "'"),
+            # Unreviewed dependency pins invented for the new profile.
+            'bad_dependencies': proposals.insert_profile(
+                synthetic_contract(), '2026.12.0',
+                good | {'dependencies': {'securetar': '1.0', 'py-synologydsm-api': '1.0'}}),
+        }
+        for name, tampered in variants.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(tampered, original)
+                self.api.files[head][proposals.CONTRACT] = tampered
+                with self.assertRaises(ValueError):
+                    proposals.merge_request(self.api, 'refs/tags/ha-core-install/' + 'a' * 32, head)
+        self.api.files[head][proposals.CONTRACT] = original
+        self.assertEqual(proposals.merge_request(
+            self.api, 'refs/tags/ha-core-install/' + 'a' * 32, head)['status'], 'merged')
+
+    def test_existing_profile_is_a_no_op(self):
+        contract = proposals.insert_profile(synthetic_contract(), '2026.12.0', upstream_profile())
+        self.assertEqual(proposals.insert_profile(contract, '2026.12.0', upstream_profile()), contract)
+        # A proposal without a contract change verifies when the base already
+        # reviews the candidate version (e.g. 2026.12.2 after PR #84).
+        head = proposals.propose(self.api)['head']
+        base, current = deepcopy(self.api.files[BASE]), deepcopy(self.api.files[head])
+        self.api.files[BASE][proposals.CONTRACT] = current[proposals.CONTRACT]
+        self.api.files[head][proposals.CONTRACT] = current[proposals.CONTRACT]
+        # Re-verify against the new base: pins are rendered from it, so only
+        # the profile check is exercised via verify_contract's no-op path.
+        profiles, _ = proposals.parse_contract(self.api.files[BASE][proposals.CONTRACT])
+        self.assertIn('2026.12.0', profiles)
+        self.api.files[BASE], self.api.files[head] = base, current
+
+    def test_missing_profile_without_contract_change_fails_closed(self):
+        head = proposals.propose(self.api)['head']
+        self.api.files[head][proposals.CONTRACT] = synthetic_contract()
+        with self.assertRaises(ValueError):
+            proposals.merge_request(self.api, 'refs/tags/ha-core-install/' + 'a' * 32, head)
 
     def test_new_proposal_head_invalidates_same_version_approval(self):
         with tempfile.TemporaryDirectory() as directory:

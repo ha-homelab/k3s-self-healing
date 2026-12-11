@@ -12,7 +12,7 @@ sequenceDiagram
   participant H as Home Assistant
   participant W as External updater
   G->>G: Discover stable release and immutable image digest
-  G->>G: Create one version PR with both image pins
+  G->>G: Create one version PR with both image pins and any new profile
   W->>G: Read and validate exact proposal via Git
   W->>H: Offer version, PR link and candidate identity
   H->>W: User Install: exact version and candidate
@@ -24,10 +24,57 @@ sequenceDiagram
 ```
 
 The proposal changes only `helm/values-pajikos.yaml`,
-`native_backup/cronjob.yaml` and `core_updates/candidate.json`. The manifest
-contains public source metadata, not the private approval candidate or backup
-receipt. Each version has one `ha-core-updates/VERSION` branch. A partially
-created PR is completed on retry. A closed PR is not automatically reopened.
+`native_backup/cronjob.yaml` and `core_updates/candidate.json`, or those three
+files plus `native_backup/contract.py` when the version has no reviewed backup
+profile yet. The manifest contains public source metadata, not the private
+approval candidate or backup receipt. Each version has one
+`ha-core-updates/VERSION` branch. A partially created PR is completed on retry.
+A closed PR is not automatically reopened.
+
+## Reviewed backup profile
+
+Native preflight refuses a Core candidate whose backup source or dependencies
+differ from a reviewed profile in `native_backup/contract.py`. For a stable
+version that the contract does not review yet, the proposal derives the profile
+from the exact upstream tag `home-assistant/core@VERSION`:
+
+- every `homeassistant/components/backup/*.py` blob, keyed as
+  `components/backup/...`, plus `homeassistant/components/synology_dsm/backup.py`,
+  each as the SHA-256 of the raw file bytes;
+- `source_sha256`, the SHA-256 of those fingerprints as sorted, compact JSON, so
+  a profile cannot drift from its own file list;
+- the `securetar` and `py-synologydsm-api` pins from `requirements_all.txt`.
+
+The proposal writes exactly one `REVIEWED_PROFILES['VERSION'] = {...}`
+assignment immediately before `def source_digest(` and re-parses the result
+before pushing it. A version that is already reviewed inserts nothing. A
+non-stable version, missing upstream pins for those two packages, or an
+ambiguous insertion point fails the proposal instead of guessing.
+
+The merge gate stays fail-closed. A proposal may change either the existing
+three files or those three plus the contract, and nothing else. Both contract
+versions are read with `ast` as string-only literals and are never executed, so
+a proposal head cannot run code during verification. When the contract is
+listed, the head must differ from the base, must add exactly one profile for
+the manifest version, and must otherwise be one inserted assignment: existing
+profiles and `REVIEWED_DEPENDENCIES` are unchanged, the added fingerprints are
+SHA-256 digests whose recomputed collection digest equals `source_sha256`, and
+its dependencies, when present, must equal pins the base contract already
+reviews or the default pins. When the contract is not listed, the base must
+already review the manifest version; otherwise the proposal is refused, since
+native preflight could not accept it.
+
+The trade-off is that a profile is computed from the exact tag rather than
+written by a reviewer. Nothing is trusted beyond that: the accepted change set
+is still fixed, the fingerprints and digest are recomputed during verification,
+and the candidate image is still checked by native preflight before any
+deployment. A wrong profile can therefore reject a release, but it cannot widen
+what a proposal is allowed to change.
+
+The updater evaluates the contract its installer copied into the updater
+ConfigMap, so a newly merged profile takes effect for preflight only after the
+Core updater is reinstalled during a maintenance window; until then preflight
+still uses the previously installed contract.
 
 ## Installation order
 
@@ -78,11 +125,14 @@ workflow for the matching merge-request tag and the PR state. The updater record
 ambiguous writes as recovery-required; never clear those flags just to retry.
 Use the existing recovery/reoffer runbook after verifying actual cluster state.
 
-Backup compatibility still requires reviewed source profiles. A new stable
-release can be proposed but fail target preflight if its backup implementation
-has changed. Review and release a compatible profile instead of bypassing that
-check. Configuration-only backup remains an explicit site policy, independent
-of proposal mode; the default sample still includes history.
+Backup compatibility still requires reviewed source profiles. A stable release
+without one gets its profile generated in the proposal from the exact tag, so a
+changed backup implementation is fingerprinted rather than assumed compatible;
+native preflight still refuses a candidate whose source or dependencies differ
+from the reviewed profile. Review and release a compatible profile instead of
+bypassing that check. Configuration-only backup remains an explicit site
+policy, independent of proposal mode; the default sample still includes
+history.
 
 An explicit `backup_mode: scheduled` policy can use an independently qualified
 backup schedule instead of creating another archive for every Core update. Full
@@ -106,7 +156,8 @@ using fixed public classifications rather than operator diagnostics.
 ## Verification scope
 
 Tests cover proposal idempotency, partial creation, closed PRs, exact changes,
-stale candidates, backup/preflight order, merge failure, and server-side
-maintenance exclusion. They use synthetic repositories and never deploy Core.
+generated and tampered contract profiles, stale candidates, backup/preflight
+order, merge failure, and server-side maintenance exclusion. They use synthetic
+repositories and never deploy Core.
 The first real new version still needs the normal explicit Install and post-run
 health checks. No simulated percentage is shown in the native UI.
