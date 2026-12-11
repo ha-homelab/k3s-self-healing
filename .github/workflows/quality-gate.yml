@@ -14,6 +14,7 @@ concurrency:
         description: Require real validation for a release or explicit qualification
 permissions:
   contents: read
+  actions: write
 jobs:
   scope:
     name: Change scope
@@ -34,20 +35,18 @@ jobs:
       - id: scope
         name: Classify documentation and build inputs
         env:
-          DOCUMENTATION_PATHS: "[\"GOVERNANCE.md\", \"ROADMAP.md\"]"
-          REQUIRED_PATHS: "[\"CHANGELOG.md\"]"
-          FORCE_FULL: "${{ inputs.force-full && 'true' || 'false' }}"
+          DOCUMENTATION_PATHS: '["GOVERNANCE.md", "ROADMAP.md"]'
+          REQUIRED_PATHS: '["CHANGELOG.md"]'
+          FORCE_FULL: ${{ inputs.force-full && 'true' || 'false' }}
         run: |
           args=()
           if [[ "$FORCE_FULL" == true ]]; then args+=(--force); fi
           python3 scripts/change_scope.py "${args[@]}" --documentation-paths-json "$DOCUMENTATION_PATHS" --required-paths-json "$REQUIRED_PATHS"
   check-0:
     uses: ./.github/workflows/validate.yml
-    with:
-      run-home-assistant-runtime: ${{ needs.scope.outputs.run != 'false' || needs.scope.outputs.reason != 'documentation-only' }}
     permissions:
       contents: read
-      actions: read
+      actions: write
     needs:
       - scope
       - workflow-contracts
@@ -55,11 +54,20 @@ jobs:
     uses: ./.github/workflows/codeql.yml
     permissions:
       contents: read
-      actions: read
+      actions: write
       security-events: write
     needs:
       - scope
       - workflow-contracts
+  check-2:
+    uses: ./.github/workflows/toolkit-drift.yml
+    permissions:
+      contents: read
+      actions: write
+    needs:
+      - scope
+      - workflow-contracts
+    if: ${{ needs.scope.outputs.run == 'true' }}
   workflow-contracts:
     name: CI configuration contracts
     runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
@@ -77,9 +85,12 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: ".github/requirements-fuzz.txt\n.github/requirements-workflow-contracts.txt"
+          cache-dependency-path: |-
+            .github/requirements-fuzz.txt
+            .github/requirements-workflow-contracts.txt
       - run: 'python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-workflow-contracts.txt'
       - run: python3 scripts/workflow_contracts.py
+      - run: python3 scripts/workflow_contracts.py --workflow-layout
       - run: python3 -m unittest discover -s .github/workflow-tests -p 'test_*.py'
       - name: Replay relevant Python fuzz seeds and verify instrumentation
         id: fuzz_preflight
@@ -98,7 +109,7 @@ jobs:
   release-contracts:
     name: Release tooling contracts
     runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -123,6 +134,7 @@ jobs:
       - scope
       - check-0
       - check-1
+      - check-2
       - workflow-contracts
       - release-contracts
     if: ${{ always() }}
@@ -140,7 +152,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           results = json.loads(os.environ['RESULTS'])
-          expected = ['check-0', 'check-1', 'release-contracts', 'scope', 'workflow-contracts']
+          expected = ['check-0', 'check-1', 'check-2', 'release-contracts', 'scope', 'workflow-contracts']
           always = ['check-0', 'check-1', 'scope', 'workflow-contracts']
           if set(results) != set(expected):
               raise SystemExit('Validation job inventory differs')

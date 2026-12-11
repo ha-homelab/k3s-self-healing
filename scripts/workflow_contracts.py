@@ -20,6 +20,7 @@ COMMIT_SHA_PATTERN = r"[0-9a-f]{40}"
 QUALITY_GATE = "quality-gate.yml"
 RELEASE_PIPELINE = "release-pipeline.yml"
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
+WORKFLOWS_DIRECTORY = ".github/workflows"
 
 
 class UniqueKeyLoader(yaml.BaseLoader):
@@ -35,6 +36,97 @@ class UniqueKeyLoader(yaml.BaseLoader):
                 )
             mapping[key] = self.construct_object(value_node, deep=deep)
         return mapping
+
+
+def workflow_nodes(node):
+    """Yield every node of one composed workflow document."""
+    yield node
+    if isinstance(node, yaml.SequenceNode):
+        for child in node.value:
+            yield from workflow_nodes(child)
+    elif isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            yield from workflow_nodes(key)
+            yield from workflow_nodes(value)
+
+
+def workflow_scalars(node):
+    """Yield every scalar node of one composed workflow document."""
+    for candidate in workflow_nodes(node):
+        if isinstance(candidate, yaml.ScalarNode):
+            yield candidate
+
+
+def _node_layout_violations(document):
+    """Return the line-local layout problems of one composed document."""
+    found = set()
+    for node in workflow_nodes(document):
+        if not isinstance(node, yaml.ScalarNode):
+            if node.flow_style and node.start_mark.line != node.end_mark.line:
+                found.add(
+                    (
+                        node.start_mark.line + 1,
+                        "flow collection continues on a continuation line",
+                    )
+                )
+            continue
+        if node.style in ("|", ">") or node.start_mark.line == node.end_mark.line:
+            continue
+        shape = (
+            "quoted value continues on a continuation line"
+            if node.style
+            else "plain value continues on a continuation line"
+        )
+        found.add((node.start_mark.line + 1, shape))
+    return found
+
+
+def _line_layout_violations(lines):
+    """Return the key/value layout problems of one workflow source."""
+    found = set()
+    for index, line in enumerate(lines):
+        match = re.match(r"^( *)([A-Za-z0-9_.-]+):\s*(#.*)?$", line)
+        if match is None:
+            continue
+        indent = len(match.group(1))
+        following = next(
+            ((number, item) for number, item in enumerate(lines[index + 1:], start=index + 2)
+             if item.strip()),
+            (0, ""),
+        )
+        if following[1].startswith(" " * indent + "- "):
+            found.add((index + 1, "sequence item shares its key's column"))
+        if re.match(r"^\s*[\[{]", following[1]):
+            found.add((following[0], "flow collection starts on the line after its key"))
+    for number, line in enumerate(lines, start=1):
+        if re.match(r"^\s*-\s+[&*]\S+\s*$", line):
+            found.add((number, "sequence item holds only an anchor or alias"))
+    return found
+
+
+def layout_violations(source):
+    """List the workflow shapes that a strict config reader refuses.
+
+    GitHub accepts every one of them, so actionlint and a YAML loader stay
+    silent while the configuration check fails and keeps failing on every pull
+    request of the repository.
+    """
+    found = set()
+    for document in yaml.compose_all(source, Loader=yaml.BaseLoader):
+        found.update(_node_layout_violations(document))
+    found.update(_line_layout_violations(source.splitlines()))
+    return sorted(found)
+
+
+def validate_layout(directory: Path) -> None:
+    """Refuse the shapes that keep a strict configuration check failing."""
+    problems = [
+        f"{path.name}:{line}: {shape}"
+        for path in sorted((directory / WORKFLOWS_DIRECTORY).glob("*.y*ml"))
+        for line, shape in layout_violations(path.read_text())
+    ]
+    if problems:
+        raise ValueError("Strict config reader rejects " + "; ".join(problems))
 
 
 def codeql_pins(job):
@@ -151,8 +243,10 @@ def configured_workflow_pins(directory):
     pins = {}
     for section, workflow in (("coverage", "coverage-upload.yml"), ("fuzzing", "fuzz.yml")):
         configuration = policy.get(section)
-        if configuration:
-            reference = configuration["toolkit_ref"]
+        if configuration is not None:
+            if not isinstance(configuration, dict):
+                raise ValueError("Toolkit workflow configuration must be a mapping")
+            reference = configuration.get("toolkit_ref")
             if not isinstance(reference, str) or not re.fullmatch(COMMIT_SHA_PATTERN, reference):
                 raise ValueError("Toolkit workflow pins must be full commit SHAs")
             pins[f"victron-venus/venus-os-ci-toolkit/.github/workflows/{workflow}"] = reference
@@ -190,7 +284,7 @@ def validate_generator_pins(directory, workflows):
         if filename not in {QUALITY_GATE, RELEASE_PIPELINE, "release-quality-gate.yml"}:
             validate_workflow_pins(filename, workflow, None)
             continue
-        source = (directory / ".github/workflows" / filename).read_text()
+        source = (directory / WORKFLOWS_DIRECTORY / filename).read_text()
         if not source.startswith(
             "# Generated by venus-os-ci-toolkit/scripts/install_release.py;"
         ):
@@ -425,9 +519,40 @@ def validate_release_channels(policy, workflows):
     if (
         caller.get("uses") != LOCAL_WORKFLOW_PREFIX + name
         or caller.get("needs") != "prepare"
-        or caller.get("with") != {"channel": "${{ needs.prepare.outputs.channel }}"}
+        or caller.get("with") not in (
+            {"channel": "${{ needs.prepare.outputs.channel }}"},
+            {
+                "channel": "${{ needs.prepare.outputs.channel || "
+                "(github.event_name == 'push' && 'beta' || "
+                "github.event_name == 'schedule' && 'nightly' || inputs.channel) }}"
+            },
+        )
     ):
         raise ValueError("Release validation must consume the prepared channel")
+
+
+def validate_automatic_push_admission(policy, workflows):
+    """Keep this release-only exception explicit and reject regeneration drift."""
+    selected = policy.get("change_scope", {}).get("automatic_release_test_paths")
+    for name, workflow in workflows.items():
+        markers = [
+            job_name
+            for job_name, job in workflow.get("jobs", {}).items()
+            for step in job.get("steps", [])
+            if step.get("name") == "Retain test-only push admission"
+        ]
+        if markers and (
+            name != RELEASE_PIPELINE
+            or selected is None
+            or markers != ["prepare"]
+        ):
+            raise ValueError("Unconfigured automatic push admission")
+    if selected is not None:
+        if __package__:
+            from .release_push_scope import validate_workflow  # pylint: disable=import-outside-toplevel
+        else:
+            from release_push_scope import validate_workflow  # pylint: disable=import-outside-toplevel
+        validate_workflow(policy, workflows.get(RELEASE_PIPELINE, {}))
 
 
 def validate(directory: Path, *, actions_only=False) -> None:
@@ -435,7 +560,7 @@ def validate(directory: Path, *, actions_only=False) -> None:
     policy = json.loads((directory / ".release-policy.json").read_text())
     sources = {
         path.name: path.read_text()
-        for path in (directory / ".github/workflows").glob("*.y*ml")
+        for path in (directory / WORKFLOWS_DIRECTORY).glob("*.y*ml")
     }
     workflows = {
         # UniqueKeyLoader inherits BaseLoader: no Python object construction.
@@ -447,6 +572,7 @@ def validate(directory: Path, *, actions_only=False) -> None:
     validate_generator_pins(directory, workflows)
     if actions_only:
         return
+    validate_automatic_push_admission(policy, workflows)
     visited = validate_graph(workflows, policy["validation_workflows"])
     for filename, workflow in workflows.items():
         if (
@@ -473,5 +599,15 @@ def validate(directory: Path, *, actions_only=False) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--actions-only", action="store_true")
-    validate(Path.cwd(), actions_only=parser.parse_args().actions_only)
-    print("CI entry point, timeouts and CodeQL pins are consistent.")
+    parser.add_argument(
+        "--workflow-layout",
+        action="store_true",
+        help="refuse the workflow shapes a strict configuration reader rejects",
+    )
+    arguments = parser.parse_args()
+    if arguments.workflow_layout:
+        validate_layout(Path.cwd())
+        print("Workflow layout is accepted by strict configuration readers.")
+    else:
+        validate(Path.cwd(), actions_only=arguments.actions_only)
+        print("CI entry point, timeouts and CodeQL pins are consistent.")

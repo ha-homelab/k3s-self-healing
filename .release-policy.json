@@ -7,7 +7,8 @@
   "version_file": "SOURCE_VERSION",
   "validation_workflows": [
     "validate.yml",
-    "codeql.yml"
+    "codeql.yml",
+    "toolkit-drift.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -26,7 +27,7 @@
   "versioning": {
     "schema": 1,
     "promotion": "promote-bytes",
-    "toolkit_revision": "8c0743a8db82adb291eee77cbe4d9bfd07218ee3",
+    "toolkit_revision": "28ff8fea84401c9b85446eafa3332af1b6d4f7db",
     "files": [
       {
         "path": "SOURCE_VERSION",
@@ -47,7 +48,7 @@
     ]
   },
   "fuzzing": {
-    "toolkit_ref": "815827a27674ca813f66757fbdba2ac60e729e26"
+    "toolkit_ref": "28ff8fea84401c9b85446eafa3332af1b6d4f7db"
   },
   "release_contract_python": "3.14",
   "change_scope": {

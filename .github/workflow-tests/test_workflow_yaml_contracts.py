@@ -212,6 +212,26 @@ steps:
                 with self.subTest(policy_reference=reference), self.assertRaises(ValueError):
                     CONTRACTS.generator_pins(root)
 
+    def test_fuzz_configuration_may_be_absent_or_null(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CONTRACTS.validate_fuzz_pins(root, {})
+            for policy in ({}, {"fuzzing": None}):
+                (root / ".release-policy.json").write_text(json.dumps(policy))
+                with self.subTest(policy=policy):
+                    CONTRACTS.validate_fuzz_pins(root, {})
+
+    def test_declared_fuzz_configuration_requires_mapping_and_sha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for configuration in ({}, {"enabled": True}, [], "", False, 0, "enabled",
+                                  {"toolkit_ref": None}, {"toolkit_ref": 42},
+                                  {"toolkit_ref": "main"}, {"toolkit_ref": "a" * 39},
+                                  {"toolkit_ref": "A" * 40}):
+                (root / ".release-policy.json").write_text(json.dumps({"fuzzing": configuration}))
+                with self.subTest(configuration=configuration), self.assertRaises(ValueError):
+                    CONTRACTS.validate_fuzz_pins(root, {})
+
     def test_consumer_fuzz_pins_agree_without_generator_manifest(self):
         action = "victron-venus/venus-os-ci-toolkit/.github/workflows/fuzz.yml"
         with tempfile.TemporaryDirectory() as directory:
@@ -243,6 +263,45 @@ steps:
             workflow = {"jobs": {"build": {"uses": "owner/repo/.github/workflows/build.yml@main"}}}
             with self.assertRaises(ValueError):
                 CONTRACTS.validate_generator_pins(root, {"other.yml": workflow})
+
+    def test_scheduled_review_guards_cannot_be_skipped(self):
+        """Neither `if:` nor `continue-on-error:` may silence a review deadline.
+
+        The schedule check in test_oci_tools.py keeps the cadence, both guard
+        steps and bans these two keys anywhere in the file, but it reads the
+        workflow with the standard library alone and cannot tell a gated step
+        from an unrelated one. This test reads real YAML and checks the exact
+        step and its job; a job-level override takes its steps with it either
+        way.
+
+        This file is vendored to consumers as `.github/workflow-tests/`, and
+        only the toolkit schedules these guards, so the test skips there.
+        """
+        path = ROOT / ".github/workflows/disposition-expiry.yml"
+        if not path.exists():
+            self.skipTest("this repository does not schedule the review-deadline guards")
+
+        def gated(entry):
+            """Whether this step or job can be skipped, or fail without failing the run."""
+            allowed = str(entry.get("continue-on-error", "false")).lower()
+            return "if" in entry or allowed != "false"
+
+        workflow = yaml.load(
+            path.read_text(),
+            Loader=CONTRACTS.UniqueKeyLoader,  # nosec B506 - BaseLoader subclass, no object construction
+        )
+        for command in ("python3 scripts/check_trivy_ignore_expiry.py",
+                        "python3 scripts/build_oci_tools.py validate"):
+            with self.subTest(command=command):
+                carriers = [(job, step) for job in workflow["jobs"].values()
+                            for step in job.get("steps") or ()
+                            if command in str(step.get("run", "")).splitlines()]
+                self.assertTrue(carriers, f"no step runs {command} any more")
+                self.assertTrue([pair for pair in carriers
+                                 if not gated(pair[0]) and not gated(pair[1])],
+                                f"every step running {command} is skipped by `if:` or"
+                                " allowed to fail, on the step or its job, so the deadline"
+                                " goes unreported")
 
 
 if __name__ == "__main__":
