@@ -5,6 +5,9 @@
 ### Changed
 
 - Refresh pinned dependencies and reusable workflows since 0.2.4; no functional change is recorded for this base.
+- Generate the reviewed backup profile in Core update proposals from the exact
+  upstream tag, and accept `native_backup/contract.py` in a proposal only when it
+  inserts that one profile and nothing else.
 
 ### Upgrade
 
