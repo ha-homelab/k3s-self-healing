@@ -158,7 +158,8 @@ def create_app(store, runtime, settings, token, worker=run):
                 validate_merge_resume(current, backup_mode(settings))
                 if guard := app.get('recorder_budget_guard'):
                     guard.assert_update_idle()
-                store.update(stage='preparing', merge_wait_error=current['last_error'], last_error='')
+                new_value = current.get('last_error') or current.get('merge_wait_error') or ''
+                store.update(stage='preparing', merge_wait_error=new_value, last_error='')
         except (ValueError, RuntimeError, TypeError):
             return web.json_response({'error': 'Confirmed merge recovery is unavailable'}, status=409)
         task = asyncio.create_task(asyncio.to_thread(worker, store, runtime, settings, resume_merged=True))
