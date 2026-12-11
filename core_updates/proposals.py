@@ -7,7 +7,10 @@ Neither Actions mode has Kubernetes credentials or performs a deployment.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
+import difflib
+import hashlib
 import json
 import os
 import re
@@ -23,10 +26,134 @@ from runtime import image_for, release, urlopen
 
 VALUES = 'helm/values-pajikos.yaml'
 BACKUP = 'native_backup/cronjob.yaml'
+CONTRACT = 'native_backup/contract.py'
 MANIFEST = 'core_updates/candidate.json'
+UPSTREAM = 'home-assistant/core'
 BRANCH_PREFIX = 'ha-core-updates/'
 REQUEST_PREFIX = 'ha-core-install/'
 SHA = re.compile(r'[0-9a-f]{40}\Z')
+
+
+def _literal(node):
+    """AST literal for one reviewed-profile fragment; never evaluates code."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Dict):
+        result = {}
+        for key, value in zip(node.keys, node.values):
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value in result:
+                raise ValueError('Reviewed profile is not a string mapping')
+            result[key.value] = _literal(value)
+        return result
+    raise ValueError('Reviewed profile is not a literal mapping')
+
+
+def parse_contract(content):
+    """Profiles and pins from contract.py, parsed (not executed) so an
+    untrusted proposal head cannot run code during verification."""
+    profiles = {}
+    dependencies = None
+    for node in ast.parse(content).body:
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == 'REVIEWED_DEPENDENCIES':
+                dependencies = _literal(node.value)
+            elif isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
+                version = target.slice.value
+                if not isinstance(version, str) or version in profiles:
+                    raise ValueError('Reviewed profile key is invalid or duplicated')
+                profiles[version] = _literal(node.value)
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'REVIEWED_PROFILES'
+                                                for t in targets):
+            if not isinstance(node.value, ast.Dict):
+                raise ValueError('Reviewed profiles are not a literal mapping')
+            for version, profile in _literal(node.value).items():
+                if version in profiles:
+                    raise ValueError('Reviewed profile key is duplicated')
+                profiles[version] = profile
+    if dependencies is None:
+        raise ValueError('Reviewed dependency pins are missing')
+    return profiles, dependencies
+
+
+def _check_profile(profile):
+    allowed = {'files', 'source_sha256', 'dependencies'}
+    if not isinstance(profile, dict) or not {'files', 'source_sha256'} <= set(profile) <= allowed:
+        raise ValueError('Reviewed profile has an unexpected shape')
+    files = profile['files']
+    if not files or any(not re.fullmatch(r'[0-9a-f]{64}', digest) for digest in files.values()):
+        raise ValueError('Reviewed profile files are invalid')
+    digest = hashlib.sha256(json.dumps(
+        files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if digest != profile['source_sha256']:
+        raise ValueError('Reviewed profile source digest does not match its files')
+    if 'dependencies' in profile and set(profile['dependencies']) != {'securetar', 'py-synologydsm-api'}:
+        raise ValueError('Reviewed profile dependencies are invalid')
+
+
+def verify_contract(base, head, version):
+    """Head may only insert the candidate's profile into contract.py."""
+    base_profiles, _ = parse_contract(base)
+    head_profiles, _ = parse_contract(head)
+    for known, profile in base_profiles.items():
+        _check_profile(profile)
+        if head_profiles.get(known) != profile:
+            raise ValueError('Reviewed profile was modified')
+    added = set(head_profiles) - set(base_profiles)
+    if added != {version}:
+        raise ValueError('Contract adds no profile or a profile for another version')
+    profile = head_profiles[version]
+    _check_profile(profile)
+    # Nothing may change except one inserted assignment for this version.
+    base_lines, head_lines = base.splitlines(keepends=True), head.splitlines(keepends=True)
+    changes = [op for op in difflib.SequenceMatcher(a=base_lines, b=head_lines, autojunk=False).get_opcodes()
+               if op[0] != 'equal']
+    if len(changes) != 1 or changes[0][0] != 'insert':
+        raise ValueError('Contract changed beyond the added reviewed profile')
+    _, _, _, start, end = changes[0]
+    inserted = ''.join(head_lines[start:end])
+    statements = ast.parse(inserted).body
+    if len(statements) != 1 or not isinstance(statements[0], ast.Assign) or not any(
+            isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == version
+            for t in statements[0].targets):
+        raise ValueError('Contract changed beyond the added reviewed profile')
+
+
+def build_profile(fetch, version):
+    """Deterministic reviewed profile from the exact upstream tag."""
+    version_tuple(version)
+    if 'b' in version:
+        raise ValueError('Core proposals require a stable version')
+    files = {}
+    for path in sorted(fetch.list_dir(version, 'homeassistant/components/backup')):
+        if path.endswith('.py'):
+            files[path.removeprefix('homeassistant/')] = hashlib.sha256(fetch.read_file(version, path)).hexdigest()
+    synology = 'homeassistant/components/synology_dsm/backup.py'
+    files['components/synology_dsm/backup.py'] = hashlib.sha256(fetch.read_file(version, synology)).hexdigest()
+    dependencies = {}
+    for line in fetch.read_file(version, 'requirements_all.txt').decode().splitlines():
+        match = re.fullmatch(r'(securetar|py-synologydsm-api)==([^\s;]+)', line.strip())
+        if match:
+            dependencies[match.group(1)] = match.group(2)
+    if set(dependencies) != {'securetar', 'py-synologydsm-api'}:
+        raise ValueError('Upstream dependency pins are missing')
+    return {'files': files,
+            'source_sha256': hashlib.sha256(json.dumps(
+                files, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+            'dependencies': dependencies}
+
+
+def insert_profile(contract_content, version, profile):
+    """Append one profile assignment; generated text is verified afterwards."""
+    profiles, _ = parse_contract(contract_content)
+    if version in profiles:
+        return contract_content
+    block = (f"\nREVIEWED_PROFILES[{version!r}] = " + repr(profile) + "\n").encode()
+    content = contract_content.encode()
+    marker = b'\ndef source_digest('
+    if content.count(marker) != 1:
+        raise ValueError('Contract insertion point is ambiguous')
+    return (content.replace(marker, block + marker, 1)).decode()
 
 
 def render_pins(values, backup, image):
@@ -63,11 +190,34 @@ def validate_manifest(data, image=None, ready=True):
 
 def verify_content(data, image, changed, base_reader, head_reader, ready=True):
     validate_manifest(data, image, ready=ready)
-    if set(changed) != {VALUES, BACKUP, MANIFEST}:
+    if set(changed) not in ({VALUES, BACKUP, MANIFEST}, {VALUES, BACKUP, MANIFEST, CONTRACT}):
         raise ValueError('Core proposal changes files outside the two image pins and manifest')
     expected = render_pins(base_reader(VALUES), base_reader(BACKUP), image)
     if any(head_reader(path) != content for path, content in expected.items()):
         raise ValueError('Core proposal contains changes other than the exact image pins')
+    base_contract = base_reader(CONTRACT)
+    base_profiles, base_dependencies = parse_contract(base_contract)
+    version = data['version']
+    if CONTRACT not in set(changed):
+        # Fail closed: a proposal for a version with no reviewed profile (and
+        # no contract change) can never pass native preflight.
+        if version not in base_profiles:
+            raise ValueError('Core proposal has no reviewed backup profile for its version')
+        return
+    head_contract = head_reader(CONTRACT)
+    if head_contract == base_contract:
+        raise ValueError('Core proposal lists the contract but does not change it')
+    verify_contract(base_contract, head_contract, version)
+    _, head_dependencies = parse_contract(head_contract)
+    if head_dependencies != base_dependencies:
+        raise ValueError('Core proposal changes reviewed dependency pins')
+    profile = parse_contract(head_contract)[0][version]
+    # Dependencies must match a profile the contract already reviews (or the
+    # default pins), mirroring validate_snapshot; files are pinned upstream.
+    reviewed = [p.get('dependencies', base_dependencies) for p in base_profiles.values()]
+    reviewed.append(base_dependencies)
+    if profile.get('dependencies', base_dependencies) not in reviewed:
+        raise ValueError('Core proposal profile dependencies require review')
 
 
 def read_proposal(source, image):
@@ -136,8 +286,8 @@ class GitHub:
             raise ValueError('Explicit repository and Actions token are required')
         self.repository, self.token = repository, token
 
-    def api(self, path, data=None, method=None):
-        request = Request('https://api.github.com/repos/' + self.repository + '/' + path,
+    def api(self, path, data=None, method=None, base=None):
+        request = Request('https://api.github.com/repos/' + (base or self.repository) + '/' + path,
             data=json.dumps(data).encode() if data is not None else None,
             method=method, headers={'Authorization': 'Bearer ' + self.token,
                 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json',
@@ -154,6 +304,23 @@ class GitHub:
         if data.get('encoding') != 'base64' or data.get('type') != 'file':
             raise ValueError('Proposal source must be a regular file')
         return base64.b64decode(data['content']).decode()
+
+    def read_file(self, ref, path):
+        """Raw upstream bytes at an exact tag; failures stay fail-closed."""
+        request = Request('https://raw.githubusercontent.com/' + UPSTREAM + '/' + quote(ref, safe='') + '/' + path,
+            headers={'Authorization': 'Bearer ' + self.token,
+                     'Accept': 'application/vnd.github.raw', 'User-Agent': 'ha-core-proposals'})
+        try:
+            with urlopen(request, timeout=60) as response:
+                return response.read()
+        except HTTPError as error:
+            raise GitHubError(error.code) from None
+
+    def list_dir(self, ref, path):
+        """All upstream paths under a directory, via one recursive tree."""
+        tree = self.api('git/trees/' + quote(ref, safe='') + '?recursive=1', base=UPSTREAM)
+        return [item['path'] for item in tree.get('tree', [])
+                if item.get('type') == 'blob' and item['path'].startswith(path + '/')]
 
     def commit(self, parent, files, message):
         base_tree = self.api('git/commits/' + parent)['tree']['sha']
@@ -196,6 +363,14 @@ def propose(api):
     else:
         data = {'schema': 1, 'version': version, 'image': image, 'base_commit': main, 'pull_request': 0}
         files = render_pins(values, backup, image)
+        contract_content = api.read(main, CONTRACT)
+        profiles, _ = parse_contract(contract_content)
+        if version not in profiles:
+            # Generate the reviewed profile from the exact upstream tag so the
+            # proposal merges with a contract preflight can accept.
+            updated = insert_profile(contract_content, version, build_profile(api, version))
+            verify_contract(contract_content, updated, version)
+            files[CONTRACT] = updated
         files[MANIFEST] = json.dumps(data, indent=2) + '\n'
         head = api.commit(main, files, 'Propose Home Assistant ' + version)
         api.api('git/refs', {'ref': 'refs/heads/' + branch, 'sha': head})
