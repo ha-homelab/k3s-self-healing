@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
+import subprocess  # nosec B404: fixed read-only Git argv, shell is never enabled
 from pathlib import Path
 
 if __package__:
