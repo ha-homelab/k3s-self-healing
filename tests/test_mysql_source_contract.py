@@ -18,7 +18,7 @@ def require_capture_checks(validation, codeql):
     assert 'if' not in source
     setups = [s for s in source['steps'] if s.get('uses') == GO_ACTION]
     assert len(setups) == 1 and 'if' not in setups[0]
-    assert setups[0]['with']['go-version'] == '1.27.4'
+    assert setups[0]['with']['go-version'] == '1.27.5'
     assert setups[0]['with']['cache-dependency-path'] == MODULE + '/go.sum'
     tests = [s for s in source['steps'] if s.get('run', '').startswith('go test ')]
     assert len(tests) == 1 and 'if' not in tests[0]
@@ -32,7 +32,7 @@ def require_capture_checks(validation, codeql):
     assert initializers[0]['with']['build-mode'] == "${{ matrix.language == 'go' && 'manual' || '' }}"
     setups = [s for s in analyze['steps'] if s.get('uses') == GO_ACTION]
     assert len(setups) == 1 and setups[0]['if'] == "matrix.language == 'go'"
-    assert setups[0]['with']['go-version'] == '1.27.4'
+    assert setups[0]['with']['go-version'] == '1.27.5'
     assert analyze['steps'].index(setups[0]) < analyze['steps'].index(initializers[0])
     builds = [s for s in analyze['steps'] if s.get('run', '').startswith('go build ')]
     assert len(builds) == 1 and builds[0]['if'] == "matrix.language == 'go'"
