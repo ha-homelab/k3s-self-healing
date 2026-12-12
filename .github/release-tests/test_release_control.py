@@ -10,6 +10,7 @@
 
 import argparse
 import base64
+import contextlib
 import gc
 import hashlib
 import importlib.util
@@ -1588,6 +1589,51 @@ class FakeGitHub:
 
 # Each public method covers an independent adversarial release condition.
 # pylint: disable-next=too-many-public-methods
+class PortableCheckoutTests(unittest.TestCase):
+    """Read the checked-out commit on every release platform, Windows included."""
+
+    @staticmethod
+    def _commit(directory: Path) -> str:
+        environment = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "release-test",
+            "GIT_AUTHOR_EMAIL": "release-test@example.invalid",
+            "GIT_COMMITTER_NAME": "release-test",
+            "GIT_COMMITTER_EMAIL": "release-test@example.invalid",
+        }
+        (directory / "marker").write_text("release\n", encoding="utf-8")
+        for argv in (
+            ["git", "init", "-q"],
+            ["git", "add", "marker"],
+            ["git", "commit", "-q", "-m", "release"],
+        ):
+            subprocess.run(  # nosec B603, B607
+                argv, cwd=directory, env=environment, check=True,
+            )
+        return subprocess.check_output(  # nosec B603, B607
+            ["git", "rev-parse", "HEAD"], cwd=directory, env=environment, text=True,
+        ).strip()
+
+    def test_checked_out_sha_reads_git_without_the_posix_runner(self):
+        """Windows build jobs call this helper where the supervised runner refuses."""
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            expected = self._commit(repository)
+            with patch.object(
+                rc, "run_process", side_effect=NotImplementedError("posix only"),
+            ), patch.object(rc, "resolve_executable", side_effect=lambda name: name):
+                with contextlib.chdir(repository):
+                    self.assertEqual(rc.checked_out_sha(), expected)
+
+    def test_checked_out_sha_rejects_a_directory_outside_a_repository(self):
+        """A checkout that is not a Git work tree still fails loudly."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            with self.assertRaises(rc.ReleaseError):
+                rc.checked_out_sha()
+
+
 class ReleaseControlTests(unittest.TestCase):
     """Exercise publication sequencing and adversarial promotion inputs."""
 

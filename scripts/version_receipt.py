@@ -299,7 +299,7 @@ def verify_receipts(
     covered: set[str] = set()
     results: list[dict[str, object]] = []
     for name in sorted(receipts):
-        with (directory / name).open("rb") as stream:
+        with (directory / name).open("rb") as stream:  # NOSONAR(S8707) staged directory; the receipt name is allow-listed here.
             raw = stream.read(MAX_RECEIPT_BYTES + 1)
         if len(raw) > MAX_RECEIPT_BYTES:
             raise ValueError("Oversized build receipt")
