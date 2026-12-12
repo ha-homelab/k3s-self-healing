@@ -1807,6 +1807,9 @@ class ReleaseControlTests(unittest.TestCase):
 
     def test_cancel_during_final_promotion_order_read_prevents_ledger_put(self):
         """Publisher cancellation after order reads is checked before ledger CAS."""
+        # The versioned suite ships only for a policy that renders versioning.
+        if not (Path(__file__).resolve().parent / "test_versioned_release.py").is_file():
+            self.skipTest("this policy renders no versioned release suite")
         from test_versioned_release import LedgerGitHub, policy as version_policy, state
 
         gh = LedgerGitHub()
