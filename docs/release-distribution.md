@@ -47,42 +47,10 @@ that check. Missing, altered or expired evidence fails closed. Retention tooling
 must not delete referenced RCs. No retention policy or release deletion is
 changed by this feature.
 
-## Narrow consumer migration
+## Consumer adoption
 
-The complete renderer can install the helper for new versioned consumers. For
-the independently reviewed existing FOSS release engine, use only the targeted
-mode from the reviewed canonical toolkit checkout:
-
-```sh
-python3 scripts/install_release.py /path/to/consumer --release-distribution-only --check
-python3 scripts/install_release.py /path/to/consumer --release-distribution-only
-python3 scripts/install_release.py /path/to/consumer --release-distribution-only --check
-```
-
-This mode admits only the exact known consumer source shapes recorded in the
-reviewed migration delta. It applies scripts, generated tests and documentation
-only. It preserves the complete `.github/workflows` tree, existing bounded
-readback/transport behavior, signing restrictions, native policies and the
-consumer's partial toolkit revision. Optional modules that were not installed
-remain absent. It does not enable `stable_distribution`; review that policy
-change separately. Do not invoke the broad renderer on a consumer whose
-accepted RC depends on unchanged workflows.
-
-This narrow backport preserves the existing consumer's process-execution
-implementation. The bounded async process helper belongs to the complete
-renderer only; this targeted path does not install or claim that helper.
-
-All preimages are checked before writes. New contents are staged and synced,
-then each destination is replaced by an atomic rename; caught write failures
-roll back already replaced files. A process crash is not a multi-file atomic
-transaction: mixed states are rejected on the next invocation and require
-explicit review. Unknown drift, symlinks, hard links or partly migrated bundles
-are refused. A second successful invocation makes no changes.
-
-Record the reviewed canonical commit, selected file hashes and targeted diff in
-the consumer change. This is a narrow backport, not a whole-toolkit upgrade.
-Verify the entire workflow tree against the accepted RC source before dispatch.
-The scripts-only driver may be newer than the accepted RC, but all existing
-workflow compatibility, ancestry, source-policy, attempt, gate, ledger and
-publication checks still apply. The stable tag continues to identify the RC
-source; the driver SHA is not a replacement application source.
+The complete renderer installs this helper for every versioned consumer. The
+toolkit no longer ships a per-consumer migration delta: the last reviewed
+consumer carries the full render, and `--vendored-check` compares every consumer
+with its own full render. A consumer that records `versioning.toolkit_revision`
+is compared only from that revision.
