@@ -1894,10 +1894,12 @@ def check_ancestry(gh: GitHub, sha: str, default_branch: str) -> None:
 
 def checked_out_sha() -> str:
     """Return the exact local commit used by the publication process."""
-    # Developer/CI toolchain selected by the invoking operator via PATH.
-    result = run_process(
+    # Developer/CI toolchain selected by the invoking operator via PATH. Release
+    # builds also run on Windows, where the supervised POSIX runner refuses to
+    # start, so read the commit with the interpreter's own portable subprocess.
+    result = subprocess.run(  # nosec B603, B607
         [resolve_executable("git"), "rev-parse", "HEAD"],
-        text=True, check=False, timeout=15,
+        capture_output=True, text=True, timeout=15, check=False,
     )
     require(result.returncode == 0, "Must run from the checked-out release repository")
     return result.stdout.strip()
@@ -3494,7 +3496,7 @@ def open_reviewed(
     path afterwards cannot redirect a later read or hash.
     """
     resolved = reviewed_path(path, label, must_exist=True, roots=roots, scope=scope)
-    descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))  # NOSONAR(S8707) reviewed_path confines the caller path to the trusted roots.
     try:
         metadata = os.fstat(descriptor)
         require(stat.S_ISREG(metadata.st_mode), f"{label} must be a regular file")

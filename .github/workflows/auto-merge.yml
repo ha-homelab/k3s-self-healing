@@ -30,7 +30,7 @@ concurrency:
 jobs:
   auto-merge:
     # Event metadata only wakes the evaluator; it independently reads live PRs.
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@59fdf8a865dfc33eaf571af26979277158581edf # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@4978df4e307ef77a8c56c3bdd0a30b5c275084fb # main
     with:
       pr-author: 4alvit,californiantiramisu,dependabot[bot],renovate[bot]
       merge-method: squash
