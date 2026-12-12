@@ -60,6 +60,16 @@ Callable validation workflows:
 - `.github/workflows/codeql.yml`
 - `.github/workflows/toolkit-drift.yml`
 
+This repository's generated release pipeline omits `concurrency.queue`. It still
+never cancels a running publication (`cancel-in-progress: false`), but it keeps the
+single pending run GitHub queues by default instead of the 100 that `queue: max`
+allows, because this repository's own workflow linter reports the key as an
+unexpected `concurrency` entry (actionlint 1.7.12, rhysd/actionlint#654). The
+declaration is `"release_concurrency": {"queue": "single"}` in
+`.release-policy.json`. Restore `max` once that lint step runs
+`scripts/actionlint_compat.py`, which validates the field and blanks only it in
+the lint copy.
+
 The [release strategy](../RELEASING.md) defines versioning, channels, acceptance,
 ownership, hotfixes and rollback. This document is the operational runbook.
 
