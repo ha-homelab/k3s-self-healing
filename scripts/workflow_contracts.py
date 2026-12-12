@@ -339,12 +339,26 @@ def validate_coverage_producer(producer, report, ref):
     """Keep a producer's exported artifact and shared pin aligned with policy."""
     name = "coverage-" + report["name"]
     if "uses" in producer:
+        inputs = producer.get("with", {})
+        # The shared runner ladder publishes the suite's artifact itself, so a
+        # producer that moved onto the ladder still exports the same name the
+        # upload caller downloads. Anything else would break the chain silently.
+        if re.fullmatch(
+            r"victron-venus/venus-os-ci-toolkit/\.github/workflows/"
+            r"runner-ladder\.yml@" + COMMIT_SHA_PATTERN,
+            producer["uses"],
+        ):
+            if inputs.get("artifact-name") != name:
+                raise ValueError("Coverage producer pin or artifact differs from policy")
+            if inputs.get("artifact-path") != report["path"]:
+                raise ValueError("Coverage producer export differs from policy")
+            return
         workflow = {"cobertura": "python-ci.yml", "go": "go-ci.yml"}.get(report["format"])
         expected = f"victron-venus/venus-os-ci-toolkit/.github/workflows/{workflow}@{ref}"
         if (
             workflow is None
             or producer["uses"] != expected
-            or producer.get("with", {}).get("coverage-artifact-name") != name
+            or inputs.get("coverage-artifact-name") != name
         ):
             raise ValueError("Coverage producer pin or artifact differs from policy")
         return
