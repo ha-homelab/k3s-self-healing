@@ -2,6 +2,16 @@
 
 ## [0.2.5] - Unreleased
 
+### Removed
+
+- Retire the project-owned `test_release_read_safety.py` and
+  `test_release_response_framing.py` backports. Both asserted the bounded
+  recovery and current-attempt validation invariants through private helpers of
+  the older release engine, which the vendored engine no longer exposes, so they
+  could only fail after a re-render. The invariants stay covered by the vendored
+  `test_release_control.py` and `test_github_missing_status.py`; an older engine
+  still fails those, so the anti-regression guarantee is unchanged.
+
 ### Changed
 
 - Refresh pinned dependencies and reusable workflows since 0.2.4; no functional change is recorded for this base.
