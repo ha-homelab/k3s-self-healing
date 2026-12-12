@@ -6,7 +6,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 # renovate: toolkit-reference
-TOOLKIT_REF = "815827a27674ca813f66757fbdba2ac60e729e26"
+TOOLKIT_REF = "2b680c5f7d42780049ee38af90c0e955b6fe0f45"
 
 
 class MetadataAutomationTests(unittest.TestCase):
