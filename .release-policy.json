@@ -27,7 +27,7 @@
   "versioning": {
     "schema": 1,
     "promotion": "promote-bytes",
-    "toolkit_revision": "11c05223873311e92eb28c458052b9e0aeb7289f",
+    "toolkit_revision": "680026efc3cdc7368c03892479f60c3afdca9ac8",
     "files": [
       {
         "path": "SOURCE_VERSION",
@@ -66,5 +66,10 @@
   },
   "release_concurrency": {
     "queue": "single"
+  },
+  "validation_inputs": {
+    "validate.yml": {
+      "run-home-assistant-runtime": "${{ needs.scope.outputs.run != 'false' || needs.scope.outputs.reason != 'documentation-only' }}"
+    }
   }
 }
