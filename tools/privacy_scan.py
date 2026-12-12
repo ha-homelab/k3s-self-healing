@@ -22,11 +22,14 @@ def findings(name, text):
     for rule, pattern in PATTERNS.items():
         for match in pattern.finditer(text):
             value = match.group()
+            if rule == 'email' and match.start() >= 2 and text[match.start() - 2:match.start()] == '//':
+                continue  # URL userinfo (`https://user@host`) is not a contact address.
             if (rule == 'email' and name in {'SECURITY.md', 'CODE_OF_CONDUCT.md'}
                     and value == 'alvit.work' + '@gmail.com'):
                 continue  # Explicitly published maintainer contact, only in policy files.
-            if rule == 'email' and (value == 'git@github.com' or value.endswith(
-                    ('@example.com', '@example.invalid', '@example.test', '@users.noreply.github.com'))):
+            if rule == 'email' and (value == 'git@github.com' or value.startswith('user@')
+                                    or value.endswith(('@example.com', '@example.invalid',
+                                                       '@example.test', '@users.noreply.github.com'))):
                 continue
             if rule == 'ipv4':
                 try:
