@@ -44,6 +44,7 @@
     ".github/workflows/validate.yml",
     ".gitignore",
     ".release-policy.json",
+    ".sonarcloud.properties",
     "CHANGELOG.md",
     "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md",
