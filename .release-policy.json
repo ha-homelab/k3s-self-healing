@@ -27,7 +27,7 @@
   "versioning": {
     "schema": 1,
     "promotion": "promote-bytes",
-    "toolkit_revision": "4978df4e307ef77a8c56c3bdd0a30b5c275084fb",
+    "toolkit_revision": "2cdf603f9933740252f038af4218c2a2547aa6a3",
     "files": [
       {
         "path": "SOURCE_VERSION",
