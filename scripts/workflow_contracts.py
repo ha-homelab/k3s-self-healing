@@ -22,6 +22,7 @@ RELEASE_PIPELINE = "release-pipeline.yml"
 LOCAL_WORKFLOW_PREFIX = "./.github/workflows/"
 WORKFLOWS_DIRECTORY = ".github/workflows"
 SONAR_PROPERTIES = ".sonarcloud.properties"
+SONAR_ORGANIZATION = "sonar.organization"
 SONAR_MULTICRITERIA = "sonar.issue.ignore.multicriteria"
 # Rule repositories accepted in a tracked SonarCloud settings file. A misspelled
 # repository such as "shelldre" would otherwise silence the entry without any
@@ -682,6 +683,36 @@ def validate_sonar_multicriteria(directory: Path) -> None:
         raise ValueError("\n".join(problems))
 
 
+def sonar_organization_problems(text, repository):
+    """List the organisation declarations that cannot scan this repository."""
+    owner = repository.partition("/")[0]
+    problems = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == SONAR_ORGANIZATION and value.strip() != owner:
+            problems.append(
+                f"{SONAR_PROPERTIES}:{number}: {SONAR_ORGANIZATION} is "
+                f"'{value.strip()}' but the repository owner is '{owner}' "
+                f"({repository})"
+            )
+    return problems
+
+
+def validate_sonar_organization(directory: Path, repository: str) -> None:
+    """Reject an organisation that would scan into another owner's projects.
+
+    Automatic analysis takes the project from its own binding and ignores this
+    line, so a wrong value reports nothing there; the scanner reads it, so a
+    repository that moved between organisations would analyse into the old one.
+    """
+    path = directory / SONAR_PROPERTIES
+    if not path.exists():
+        return
+    problems = sonar_organization_problems(path.read_text(), repository)
+    if problems:
+        raise ValueError("\n".join(problems))
+
+
 def validate(directory: Path, *, actions_only=False) -> None:
     """Reject duplicate validation triggers, missing gate jobs, mixed CodeQL pins and
     SonarCloud settings that cannot apply."""
@@ -699,6 +730,7 @@ def validate(directory: Path, *, actions_only=False) -> None:
     validate_codeql_update_metadata(sources)
     validate_generator_pins(directory, workflows)
     validate_sonar_multicriteria(directory)
+    validate_sonar_organization(directory, policy["repository"])
     if actions_only:
         return
     validate_automatic_push_admission(policy, workflows)
