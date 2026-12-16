@@ -48,7 +48,14 @@ class ConsumerVersioningTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         (self.root / "scripts").mkdir()
-        for script in ("async_process.py", "release_control.py", "version_plan.py", "version_receipt.py"):
+        for script in (
+            "apply_release_plan.py",
+            "async_process.py",
+            "release_control.py",
+            "version_plan.py",
+            "version_receipt.py",
+            "version_state.py",
+        ):
             shutil.copy2(SCRIPTS / script, self.root / "scripts" / script)
         self.policy = {
             "repository": "example/consumer",
@@ -123,16 +130,38 @@ class ConsumerVersioningTests(unittest.TestCase):
         (self.root / ".release-plan.json").write_text(
             json.dumps(plan), encoding="utf-8"
         )
+        # apply_release_plan stamps a single-source tree and syncs a legacy one, so
+        # the one command serves both shapes; the legacy `sync` refuses a tree that
+        # declares version_state, and this suite runs in the consumers that do.
         self.command(
             sys.executable,
-            str(SCRIPTS / "version_plan.py"),
-            "sync",
+            str(SCRIPTS / "apply_release_plan.py"),
             "--root",
             str(self.root),
             "--plan",
             ".release-plan.json",
         )
         return plan
+
+    def test_freeze_stamps_a_consumer_that_declares_version_state(self):
+        """Prove the vendored suite works in a consumer that keeps placeholders.
+
+        This suite ships into every consumer, including the single-source trees that
+        hold one authored number in VERSION and a placeholder in every declared
+        input. A lifecycle that cannot stamp such a tree fails there and nowhere
+        here, so the fixture has to carry that shape.
+        """
+        self.policy["version_state"] = {"file": "VERSION"}
+        (self.root / ".release-policy.json").write_text(
+            json.dumps(self.policy), encoding="utf-8"
+        )
+        (self.root / "package.json").write_text(
+            '{"name":"consumer","version":"0.0.0-state"}\n', encoding="utf-8"
+        )
+        self.originals["package.json"] = (self.root / "package.json").read_bytes()
+        plan = self.freeze()
+        stamped = json.loads((self.root / "package.json").read_text())["version"]
+        self.assertEqual(stamped, plan["version"])
 
     def archive(self):
         output = self.root / "dist"
@@ -158,6 +187,18 @@ class ConsumerVersioningTests(unittest.TestCase):
         self.assertEqual(
             release_version_adapter.checked_version(self.root, "1.2.3", "beta"), "1.2.3"
         )
+        self.assertFalse((self.root / ".release-plan.json").exists())
+
+    def test_single_source_tree_proves_its_base_by_the_authored_file(self):
+        policy = json.loads((self.root / ".release-policy.json").read_text())
+        policy["version_state"] = {"file": "VERSION"}
+        policy["versioning"]["files"] = [{"path": "VERSION", "format": "text", "value": "package"}]
+        (self.root / ".release-policy.json").write_text(json.dumps(policy))
+        self.assertEqual(
+            release_version_adapter.checked_version(self.root, "1.2.3", "beta"), "1.2.3"
+        )
+        with self.assertRaisesRegex(ValueError, "authored version"):
+            release_version_adapter.checked_version(self.root, "1.2.4", "beta")
         self.assertFalse((self.root / ".release-plan.json").exists())
 
     def test_base_rejects_non_ascii_digits_and_noncanonical_versions(self):

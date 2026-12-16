@@ -83,6 +83,23 @@ class ClientTest(unittest.TestCase):
                         client.resolve_version({"version_file": name}), "1.2.3"
                     )
 
+    def test_stamped_single_source_tree_reports_the_plan_identity(self):
+        """A stamped tree carries the candidate version, so the plan supplies it."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "VERSION").write_text("1.2.3-beta.1\n")
+            (root / ".release-plan.json").write_text(
+                '{"base_version": "1.2.3", "version": "1.2.3-beta.1"}'
+            )
+            with mock.patch.object(client, "ROOT", root):
+                self.assertEqual(
+                    client.resolve_version({"version_state": {"file": "VERSION"}}),
+                    "1.2.3",
+                )
+                (root / ".release-plan.json").unlink()
+                with self.assertRaises(ValueError):
+                    client.resolve_version({"version_state": {"file": "VERSION"}})
+
     def test_reject_requested_injection(self):
         """Reject noncanonical or injected explicit version arguments."""
         for value in [

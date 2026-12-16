@@ -43,11 +43,13 @@ promotion profile, and allocated native build number. Every platform downloads
 the same immutable Actions plan artifact and runs:
 
 ```bash
-python3 scripts/version_plan.py sync --plan .release-plan.json
+python3 scripts/apply_release_plan.py --plan .release-plan.json
 ```
 
-The synchronizer checks checkout identity and owned source fields, changes only
-declared version inputs, and writes `.release-inputs.json`. Its file hashes and
+The command checks checkout identity and owned source fields, changes only
+declared version inputs, and writes `.release-inputs.json`. A tree that declares
+`version_state` carries placeholders those fields cannot match, so the same
+command stamps the frozen identity over them instead of syncing. Its file hashes and
 effective-input digest distinguish committed source from the build overlay.
 `main` and the source tag retain the base version: reproducing a candidate also
 requires its saved plan. Automatic per-candidate version commits are not enabled
@@ -326,3 +328,122 @@ Update producers and collectors together with the release installer. Projects
 using shared RC fuzzing must also pin a toolkit revision whose fuzz workflow emits
 the attempt-scoped artifact name. Updating only the publisher is deliberately
 insufficient. Previously published releases keep their original immutable evidence.
+
+## One authored number
+
+A consumer may declare a top-level `version_state`, which makes the tree carry one
+authored release number in a single file and nothing publishable anywhere else:
+
+```json
+"version_state": {"file": "VERSION"},
+"versioning": {
+  "schema": 1,
+  "files": [
+    {"path": "pyproject.toml", "format": "toml", "field": "project.version", "value": "package"},
+    {"path": "uv.lock", "format": "uv-lock", "package": "example", "value": "package"}
+  ]
+}
+```
+
+Every declared file then carries a placeholder instead of a release: a PEP 440
+local version (`0.0.0+state`) for Python inputs, a semver prerelease
+(`0.0.0-state`) for npm and Cargo manifests, and a zero base (`0.0.0`) for Apple
+metadata that accepts only numeric components. A local version is not publishable:
+PyPI must not accept local version identifiers.
+
+### Apple project files
+
+Xcode project metadata is two different types derived from the same authored
+number. `MARKETING_VERSION`, `CFBundleShortVersionString` and an XcodeGen
+`settings.base` mapping take the dotted base (`value: "base"`), while
+`CURRENT_PROJECT_VERSION` and `CFBundleVersion` take the bounded numeric
+projection of the allocated build number (`value: "apple-build"`). Counter
+declarations carry `1` in the committed tree: the number is an allocation the
+ledger owns, `stamp` rewrites it immediately before compilation, and `guard`
+proves the packaged bundle instead. A counter is never derived from the base.
+
+`pbxproj` edits require an exact 24-character configuration UUID in `package` and
+change one numeric assignment inside that configuration only. Structure, quoting
+and ordering are preserved byte for byte, and the editor refuses instead of
+guessing when the UUID names no configuration, the key is absent, the key appears
+more than once, or the value falls outside Apple's numeric limits. A project file
+whose versions are generated from a checked-in XcodeGen `project.yml` declares the
+YAML inputs (`format: "yaml"`, dotted `field`) instead of the generated project, so
+the toolkit never edits generated output; the same refusals apply to a missing,
+duplicated or flow-style YAML key.
+
+`VERSION` is the only file a bump touches, and the preparation PR holds one line:
+
+```bash
+python3 scripts/release.py prepare-version --bump minor --pr
+python3 scripts/version_state.py check
+python3 scripts/version_state.py stamp --plan .release-plan.json
+```
+
+The release build stamps the frozen plan identity over the placeholders instead of
+running the plan synchronizer, because the committed inputs are placeholders and
+the plan synchronizer verifies committed base fields. The stamped run writes the
+same `.release-inputs.json` evidence the synchronizer wrote, so receipts and
+effective-input digests are unchanged. `version_state.py guard` fails closed on an
+artifact or OCI label that still carries a placeholder, and publication refuses a
+version carrying a local label. The `release-version-state` branch keeps the plan
+ledger (channel, sequence, source SHA, build counter); it is not a second source
+of the base number.
+
+### Building the committed tree without a plan
+
+A plan exists only inside a release run, but a validation build has to compile the
+same tree, and some compilers refuse a placeholder outright: `inverter-desktop`
+builds a Rust crate whose `src-tauri/build.rs` fails on `0.0.0-state`, so the tree
+that is legitimate by policy was unbuildable outside a release. The sanctioned
+answer is one command, not a per-repository script:
+
+```bash
+python3 scripts/version_state.py materialize
+```
+
+It writes the authored base over every proven placeholder and nothing else: the
+committed placeholder shape is proved first, so it refuses a tree that already
+carries a release and a second run in the same checkout reports rather than
+quietly succeeding; a counter keeps its placeholder because only a frozen plan
+allocates a build number; and it writes no `.release-inputs.json`, because a
+local stamp is not a release receipt. It is a command rather than a documented
+snippet so the rewrite lives where the placeholder rule lives — a repository that
+needs a base for its build calls it and never re-derives which inputs to edit,
+which is the one thing every consumer gets wrong on its own.
+
+The two shapes stay separate: `materialize` carries the authored number a local
+build may use and never allocates an identity, `stamp` writes the frozen plan a
+release publishes. A build that must ship still stamps. A tree with no
+`version_state` has nothing to materialise and the command refuses instead of
+pretending to have done something.
+
+### Test fixtures
+
+A test that copies committed inputs into a scratch checkout and asks for the base
+version reads the declared manifest, which a single-source tree fills with a
+placeholder; it fails twenty minutes into a post-merge run with
+`Committed base source must contain strict X.Y.Z` instead of at review. Fixtures
+therefore call `scripts/version_fixture.py` instead of hand-rolling the copy. It
+returns data and never writes; the fixture owns its scratch tree:
+
+```python
+import version_fixture
+
+base = version_fixture.committed_base(root, policy)
+inputs = version_fixture.input_bytes(root, policy)  # {path: bytes}
+patched = version_fixture.materialized_inputs(root, policy, base)
+```
+
+`committed_base` returns the authored number when the policy declares
+`version_state` and the declared manifest otherwise, so a fixture never has to
+know which shape it is testing. `input_bytes` reads the authored file **and**
+every declared input, which is the list fixtures get wrong when they enumerate
+paths by hand. `materialized_inputs` returns the inputs rewritten with a real
+base over placeholders, for fixtures that exercise the legacy reader or
+synchronizer; it refuses a checkout that already carries a release number so a
+fixture cannot quietly start from one, and counters keep their placeholder
+because only a frozen plan allocates a build number. It returns data for a
+scratch tree; a repository's own build stamp is `version_state.py materialize`,
+which performs the same rewrite over the tree in place. The fixture helper is for
+fixtures, not for a build step that needs the checkout edited.

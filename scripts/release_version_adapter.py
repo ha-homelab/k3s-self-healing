@@ -17,9 +17,10 @@ import subprocess  # nosec B404
 from pathlib import Path
 
 if __package__:
-    from . import version_plan
+    from . import version_plan, version_state
 else:
     import version_plan
+    import version_state
 
 
 def resolve_plan_path(root: Path) -> Path:
@@ -55,7 +56,15 @@ def checked_version(root: Path, base: str, channel: str) -> str:
             raise ValueError(
                 "A frozen release plan is required for a stable final build"
             )
-        version_plan.check_base_versions(root, policy, base=base)
+        if version_state.state_file(policy) is None:
+            version_plan.check_base_versions(root, policy, base=base)
+        else:
+            # A single-source tree carries placeholders in every declared input,
+            # so the authored file is the only field that can equal the base.
+            if version_state.read_authored(root, policy) != base:
+                raise ValueError(
+                    "The authored version and the requested release disagree"
+                )
         return base
     if plan_path.is_symlink() or not plan_path.is_file():
         raise ValueError("Release plan must be a regular file")
