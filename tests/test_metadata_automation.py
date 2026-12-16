@@ -1,12 +1,15 @@
 """Guard the privileged callers' immutable metadata-only boundary."""
+import json
 import unittest
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-# renovate: toolkit-reference
-TOOLKIT_REF = "2cdf603f9933740252f038af4218c2a2547aa6a3"
+# The pin is the revision the policy records, which is what the drift gate reads.
+# A copy here was rendered at the revision before the wave that added this file,
+# so the callers named the pin and this test named the one before it.
+TOOLKIT_REF = json.loads((ROOT / ".release-policy.json").read_text())["versioning"]["toolkit_revision"]
 
 
 class MetadataAutomationTests(unittest.TestCase):
