@@ -2841,6 +2841,65 @@ class PreparationTests(unittest.TestCase):
             prepare_version.choose_version("1.2.3", ["v1.2.3"], requested="1.2.3")
 
 
+class PlanBaseTests(unittest.TestCase):
+    """The prepare step's base check must read the authored file, not the placeholders."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "VERSION").write_text("1.2.3\n")
+        self.manifests("0.0.0-state")
+
+    def manifests(self, version):
+        (self.root / "package.json").write_text(
+            json.dumps({"name": "@example/product", "version": version}) + "\n"
+        )
+        (self.root / "package-lock.json").write_text(
+            json.dumps({"name": "@example/product", "version": version,
+                        "packages": {"": {"name": "@example/product", "version": version}}}) + "\n"
+        )
+
+    def policy(self, state_file=True):
+        configuration = {
+            "mode": "release",
+            "repository": "example/product",
+            "version_file": "VERSION",
+            "versioning": {
+                "schema": 1,
+                "promotion": "promote-bytes",
+                "files": [
+                    {"path": "VERSION", "format": "text", "value": "package"},
+                    {"path": "package.json", "format": "json", "field": "version",
+                     "package": "@example/product"},
+                    {"path": "package-lock.json", "format": "npm-lock",
+                     "package": "@example/product"},
+                ],
+            },
+        }
+        if state_file:
+            configuration["version_state"] = {"file": "VERSION"}
+        return configuration
+
+    def test_a_single_source_tree_prepares_while_its_inputs_carry_placeholders(self):
+        self.assertIsNone(lifecycle.check_plan_base(self.root, self.policy(), "1.2.3"))
+        self.assertEqual(json.loads((self.root / "package.json").read_text())["version"],
+                         "0.0.0-state")
+        self.assertEqual(json.loads((self.root / "package-lock.json").read_text())["version"],
+                         "0.0.0-state")
+
+    def test_an_authored_base_that_disagrees_with_the_plan_is_refused(self):
+        with self.assertRaisesRegex(rc.ReleaseError,
+                                    "authored version and the plan base disagree"):
+            lifecycle.check_plan_base(self.root, self.policy(), "1.2.4")
+
+    def test_a_tree_without_version_state_still_compares_every_committed_input(self):
+        with self.assertRaisesRegex(versions.VersionError,
+                                    r"Version inputs do not match release plan:.*package\.json"):
+            lifecycle.check_plan_base(self.root, self.policy(state_file=False), "1.2.3")
+        self.manifests("1.2.3")
+        self.assertIsNone(lifecycle.check_plan_base(self.root, self.policy(state_file=False), "1.2.3"))
+
 
 def rewrite_retained_receipt(fixture, manifest, mutate):
     """Bind a historical receipt shape into its real synthetic immutable evidence."""

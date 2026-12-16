@@ -16,9 +16,11 @@ from pathlib import Path
 
 if __package__:
     from . import version_plan
+    from . import version_state
     from .release_version_adapter import checked_version, resolve_plan_path
 else:
     import version_plan
+    import version_state
     from release_version_adapter import checked_version, resolve_plan_path
 
 
@@ -30,7 +32,7 @@ def labels(root: Path) -> dict[str, str]:
         identity = json.loads(plan_path.read_text(encoding="utf-8"))
         package = checked_version(root, identity["base_version"], identity["channel"])
     else:
-        package = version_plan.read_base_version(root, policy)
+        package = version_state.base_version(root, policy)
         version_plan.check_base_versions(root, policy, base=package)
     # Developer/CI toolchain selected by the invoking operator via PATH.
     revision = subprocess.check_output(  # nosec B603, B607
