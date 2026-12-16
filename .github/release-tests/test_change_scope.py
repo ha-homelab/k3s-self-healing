@@ -523,10 +523,18 @@ class ChangeScopeTests(unittest.TestCase):
         result, output = self.cli("--documentation-paths-json", '["vendor/README.md"]')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            json.loads(result.stdout), {"run": False, "reason": "documentation-only"}
+            json.loads(result.stdout),
+            {
+                "run": False,
+                "reason": "documentation-only",
+                "platform": True,
+                "platform_reason": "no-platform-surface",
+            },
         )
         self.assertEqual(
-            output, "existing=value\nrun=false\nreason=documentation-only\n"
+            output,
+            "existing=value\nrun=false\nreason=documentation-only\n"
+            "platform=true\nplatform_reason=no-platform-surface\n",
         )
 
     def test_cli_repeated_paths_and_required_json(self):

@@ -27,6 +27,7 @@ if __package__:
     from . import release as client
     from . import release_control as rc
     from . import version_plan
+    from . import version_state
     from .release_state import (
         StateGitHub,
         begin_publication,
@@ -39,6 +40,7 @@ else:
     import release as client
     import release_control as rc
     import version_plan
+    import version_state
     from release_state import (
         StateGitHub,
         begin_publication,
@@ -974,6 +976,22 @@ def _base_and_parent(gh: rc.GitHub, policy: dict[str, object], inputs: dict[str,
     return client.resolve_version(policy, cast(str, inputs.get("version", ""))), None, None
 
 
+def check_plan_base(root: Path, policy: dict[str, object], base: str) -> None:
+    """Prove the plan's base version is the one this checkout is allowed to build.
+
+    A single-source tree carries placeholders in every declared input, so the
+    committed fields cannot equal the plan; the authored file is the one place
+    that can, and it is what the stamp writes from.
+    """
+    if version_state.state_file(policy) is None:
+        version_plan.check_base_versions(root, policy, base)
+        return
+    rc.require(
+        version_state.read_authored(root, policy) == base,
+        "The authored version and the plan base disagree",
+    )
+
+
 def prepare(args: argparse.Namespace) -> dict[str, object]:
     """Freeze one durable plan before any platform build consumes version files."""
     inputs = event_inputs()
@@ -996,7 +1014,7 @@ def prepare(args: argparse.Namespace) -> dict[str, object]:
     base, parent, early = _base_and_parent(gh, policy, inputs, info, run, channel)
     if early is not None:
         return early
-    version_plan.check_base_versions(Path.cwd(), policy, base)
+    check_plan_base(Path.cwd(), policy, base)
     if admitted := automatic_test_push(gh, info, run, snapshot, base):
         return admitted
     closed = rc.closed_push_cycle(gh, base, cast(str, kind))

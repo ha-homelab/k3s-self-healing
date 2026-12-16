@@ -657,6 +657,147 @@ version = "2.5.42"
             ),
         )
 
+    def test_pbxproj_refuses_a_missing_duplicated_or_absent_version_key(self):
+        a = "A" * 24
+        block = "\tUUID /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n\t\t\tMARKETING_VERSION = 2.5.41;\n\t\t};\n\t};\n"
+        declarations = [
+            {"path": "project.pbxproj", "format": "pbxproj", "package": a, "field": "MARKETING_VERSION"},
+            {"path": "project.pbxproj", "format": "pbxproj", "package": a, "field": "CURRENT_PROJECT_VERSION"},
+        ]
+        cases = {
+            "missing key": (
+                block.replace("UUID", a),
+                declarations[1],
+                "one numeric assignment",
+            ),
+            "duplicated key": (
+                block.replace("UUID", a).replace(
+                    "MARKETING_VERSION = 2.5.41;\n",
+                    "MARKETING_VERSION = 2.5.41;\n\t\t\tMARKETING_VERSION = 2.5.41;\n",
+                ),
+                declarations[0],
+                "one numeric assignment",
+            ),
+            "no version settings at all": (
+                "\tC0FFEE0000000000000000AA /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n\t\t\tPRODUCT_NAME = \"$(TARGET_NAME)\";\n\t\t};\n\t};\n",
+                declarations[1],
+                "must identify one configuration",
+            ),
+        }
+        for label, (before, declaration, reason) in cases.items():
+            with self.subTest(case=label):
+                path = self.write("project.pbxproj", before)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.sync([declaration])
+                self.assertEqual(path.read_text(), before)
+
+    def test_pbxproj_build_counter_placeholder_is_inside_platform_limits(self):
+        a = "A" * 24
+        before = "\tUUID /* Release */ = {\n\t\tisa = XCBuildConfiguration;\n\t\tbuildSettings = {\n\t\t\tCURRENT_PROJECT_VERSION = 2.5.41;\n\t\t};\n\t};\n".replace("UUID", a)
+        path = self.write("project.pbxproj", before)
+        config, plan, _ = self.sync(
+            [
+                {
+                    "path": "project.pbxproj",
+                    "format": "pbxproj",
+                    "package": a,
+                    "field": "CURRENT_PROJECT_VERSION",
+                    "value": "apple-build",
+                }
+            ]
+        )
+        self.assertEqual(
+            path.read_text(),
+            before.replace(
+                "CURRENT_PROJECT_VERSION = 2.5.41",
+                "CURRENT_PROJECT_VERSION = " + version.projections(plan)["apple-build"],
+            ),
+        )
+        counter = {
+            "path": "project.pbxproj",
+            "format": "pbxproj",
+            "package": a,
+            "field": "CURRENT_PROJECT_VERSION",
+            "value": "apple-build",
+        }
+        with self.assertRaisesRegex(ValueError, "outside platform limits"):
+            version._edit(before.encode(), counter, "0.0.0")  # pylint: disable=protected-access
+        self.assertEqual(
+            version._edit(before.encode(), counter, "1")[1],  # pylint: disable=protected-access
+            ["2.5.41"],
+        )
+
+    def test_yaml_edits_one_scalar_and_preserves_every_other_byte(self):
+        before = (
+            "name: RoomInventory\n"
+            "options:\n"
+            "  bundleIdPrefix: com.example\n"
+            "settings:\n"
+            "  base:\n"
+            '    MARKETING_VERSION: "2.5.41"\n'
+            '    CURRENT_PROJECT_VERSION: "7"\n'
+            "    DEVELOPMENT_TEAM: \"\"\n"
+            "targets:\n"
+            "  App:\n"
+            "    settings:\n"
+            "      base:\n"
+            "        PRODUCT_NAME: App\n"
+        )
+        path = self.write("project.yml", before)
+        self.sync(
+            [
+                {
+                    "path": "project.yml",
+                    "format": "yaml",
+                    "field": "settings.base.MARKETING_VERSION",
+                    "value": "base",
+                }
+            ]
+        )
+        self.assertEqual(
+            path.read_text(), before.replace('"2.5.41"', '"2.5.42"')
+        )
+        self.write("project.yml", before)
+        self.sync(
+            [
+                {
+                    "path": "project.yml",
+                    "format": "yaml",
+                    "field": "settings.base.CURRENT_PROJECT_VERSION",
+                    "value": "build",
+                }
+            ]
+        )
+        self.assertEqual(path.read_text(), before.replace('"7"', '"2005043"'))
+
+    def test_yaml_refuses_a_missing_duplicated_or_flow_style_key(self):
+        declarations = [
+            {
+                "path": "project.yml",
+                "format": "yaml",
+                "field": "settings.base.MARKETING_VERSION",
+                "value": "base",
+            }
+        ]
+        cases = {
+            "missing key": ("settings:\n  base:\n    DEVELOPMENT_TEAM: \"\"\n", "exactly once"),
+            "no version settings at all": ("name: App\ntargets:\n  App:\n    type: application\n", "exactly once"),
+            "duplicated key": (
+                "settings:\n  base:\n    MARKETING_VERSION: \"2.5.41\"\n    MARKETING_VERSION: \"2.5.41\"\n",
+                "exactly once",
+            ),
+            "flow style mapping": (
+                "settings:\n  base: {MARKETING_VERSION: \"2.5.41\"}\n",
+                "exactly once",
+            ),
+        }
+        for label, (before, reason) in cases.items():
+            with self.subTest(case=label):
+                path = self.write("project.yml", before)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.sync(declarations)
+                self.assertEqual(path.read_text(), before)
+
     def test_path_traversal_symlinks_and_hardlinks_are_rejected(self):
         self.write("original.json", '{"version":"2.5.42"}')
         (self.root / "alias.json").symlink_to(self.root / "original.json")

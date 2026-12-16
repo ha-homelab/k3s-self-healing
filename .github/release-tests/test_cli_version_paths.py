@@ -149,6 +149,22 @@ class CliPathsTests(unittest.TestCase):
             binary_metadata.hashlib.sha256(b"compiled application").hexdigest(),
         )
 
+    def test_binary_records_the_frozen_plan_rather_than_the_authored_base(self):
+        # A single-source tree keeps the base in VERSION and the identity in the
+        # plan; the artifact must report what the build was told to produce.
+        (self.root / ".release-plan.json").write_text(
+            json.dumps({"version": "1.2.3-rc.1"}), encoding="utf-8"
+        )
+        self.run_binary()
+        info = json.loads((self.assets / "build-info.json").read_bytes())
+        self.assertEqual(info["version"], "1.2.3-rc.1")
+
+    def test_binary_falls_back_to_the_authored_file_without_a_plan(self):
+        (self.root / ".release-plan.json").write_text("{}", encoding="utf-8")
+        self.run_binary()
+        info = json.loads((self.assets / "build-info.json").read_bytes())
+        self.assertEqual(info["version"], "1.2.3-rc.1")
+
     def test_binary_refuses_outside_input_and_output_without_creating_metadata(self):
         for binary, output in (
             (self.secret, self.assets / "build-info.json"),

@@ -54,6 +54,7 @@ FORMATS = {
     "python",
     "plist",
     "pbxproj",
+    "yaml",
 }
 VALUES = {"base", "full", "package", "build", "apple-build"}
 ARTIFACT_FORMATS = {
@@ -197,7 +198,7 @@ def _artifact_declaration(item):
 def _input_declaration(item):
     """Require an explicit selector for each owned source format."""
     kind = item["format"]
-    if kind in {"json", "toml", "python", "plist", "pbxproj"}:
+    if kind in {"json", "toml", "python", "plist", "pbxproj", "yaml"}:
         require("field" in item, f"{kind} requires an explicit field")
     if kind in {"cargo-lock", "uv-lock", "npm-lock", "pbxproj"}:
         require(
@@ -205,7 +206,7 @@ def _input_declaration(item):
         )
     if kind in {"text", "cargo-lock", "uv-lock", "npm-lock"}:
         require("field" not in item, f"{kind} does not accept field")
-    if kind in {"text", "python", "plist"}:
+    if kind in {"text", "python", "plist", "yaml"}:
         require("package" not in item, f"{kind} does not accept package")
 
 
@@ -1021,6 +1022,98 @@ def _pbx_edit(raw, declaration, value):  # pylint: disable=too-many-locals
     return (text[:left] + replacement + text[right:]).encode(), [old]
 
 
+def _yaml_entries(lines, start, end, parent_indent):
+    """Return the indentation and indexes of one mapping block\'s direct entries."""
+    child_indent = None
+    entries = []
+    for index in range(start, end):
+        text = lines[index].rstrip("\r\n")
+        stripped = text.strip()
+        if not stripped or stripped.startswith(("#", "---", "...")):
+            continue
+        indent = len(text) - len(text.lstrip(" "))
+        if child_indent is None:
+            if indent <= parent_indent:
+                return None, []
+            child_indent = indent
+        if indent < child_indent:
+            break
+        if indent == child_indent:
+            entries.append(index)
+    return child_indent, entries
+
+
+def _yaml_scalar_span(text, key):
+    """Return the value span of `key` on one block-mapping line, or None when absent."""
+    match = re.fullmatch(r"( *)([^#:\n]+):([^\n]*)", text)
+    if match is None or match.group(2) != key:
+        return None
+    rest = match.group(3).rstrip()
+    token = re.fullmatch(r"[ \t]*(\"[^\"\\]*\"|'[^'\\]*'|[^\s#]+)?[ \t]*(?:#.*)?", rest)
+    if token is None:
+        return None
+    if token.group(1) is None:
+        return -1, -1, None
+    start = match.start(3) + token.start(1)
+    return start, start + len(token.group(1)), token.group(1)
+
+
+def _yaml_locate(text, field):
+    """Locate one exact dotted scalar through block mappings, refusing ambiguity."""
+    lines = text.splitlines(keepends=True)
+    parent, start, end = -1, 0, len(lines)
+    for depth, key in enumerate(field):
+        _, entries = _yaml_entries(lines, start, end, parent)
+        found = []
+        for index in entries:
+            span = _yaml_scalar_span(lines[index].rstrip("\r\n"), key)
+            if span is not None:
+                found.append((index, span))
+        path = ".".join(field[: depth + 1])
+        require(
+            len(found) == 1,
+            f"YAML version key must appear exactly once at its declared path: {path}",
+        )
+        index, (begin, stop, old) = found[0]
+        if depth == len(field) - 1:
+            require(old is not None, f"YAML version key has no inline value: {path}")
+            offsets = [0]
+            for line in lines:
+                offsets.append(offsets[-1] + len(line))
+            return offsets[index] + begin, offsets[index] + stop, old
+        require(old is None, f"YAML version path must name a mapping: {path}")
+        opener = lines[index].rstrip("\r\n")
+        parent = len(opener) - len(opener.lstrip(" "))
+        start, end = index + 1, len(lines)
+        for stop_index in range(index + 1, len(lines)):
+            candidate = lines[stop_index].rstrip("\r\n")
+            if not candidate.strip() or candidate.lstrip().startswith("#"):
+                continue
+            if len(candidate) - len(candidate.lstrip(" ")) <= parent:
+                end = stop_index
+                break
+    raise VersionError("YAML version field is empty: " + ".".join(field))
+
+
+def _yaml_edit(raw, declaration, value):
+    """Replace one exact scalar in a block-mapping YAML file, byte for byte elsewhere."""
+    text = raw.decode()
+    field = _field(declaration["field"])
+    left, right, old = _yaml_locate(text, field)
+    bare = old[1:-1] if old[:1] in {'"', "'"} and old[-1:] == old[:1] else old
+    replacement = str(value)
+    if old.startswith('"'):
+        replacement = '"' + replacement + '"'
+    elif old.startswith("'"):
+        replacement = "'" + replacement + "'"
+    updated = (text[:left] + replacement + text[right:]).encode()
+    require(
+        _yaml_locate(updated.decode(), field) == (left, left + len(replacement), replacement),
+        "YAML version edit did not read back as the projected value",
+    )
+    return updated, [bare]
+
+
 def _edit(raw, declaration, value):
     kind = declaration["format"]
     if kind in {"json", "npm-lock"}:
@@ -1033,6 +1126,8 @@ def _edit(raw, declaration, value):
         return _plist_edit(raw, declaration, value)
     if kind == "pbxproj":
         return _pbx_edit(raw, declaration, value)
+    if kind == "yaml":
+        return _yaml_edit(raw, declaration, value)
     if kind == "text":
         text = raw.decode()
         match = re.fullmatch(r"(\s*)(\S+)(\s*)", text)
