@@ -794,8 +794,19 @@ class AsyncProcessTests(unittest.TestCase):
                 "time.sleep(.05)"
             )
             try:
-                with self.assertRaises(async_process.ProcessCleanupError):
-                    async_process.run_process([sys.executable, "-c", parent], timeout=0.2)
+                # The bound only has to outlast interpreter start: the leader exits
+                # after 50 ms, and the escape is what this test observes. A bound
+                # tight enough to expire first measures the host, not the code —
+                # it reports ProcessTimeout before the leader has spawned anything.
+                try:
+                    with self.assertRaises(async_process.ProcessCleanupError):
+                        async_process.run_process([sys.executable, "-c", parent], timeout=60)
+                except async_process.ProcessTimeout as error:
+                    self.fail(
+                        "the leader did not exit inside the bound, so the escaped pipe "
+                        "holder was never reached — the host could not start the "
+                        "interpreter in time: " + str(error)
+                    )
                 self.assertTrue(pid_file.exists(), "escaped pipe holder did not start")
             finally:
                 if pid_file.exists():
