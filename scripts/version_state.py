@@ -160,14 +160,18 @@ def materialized_inputs(root, policy, base):
             "Build base must be strict X.Y.Z")
     result = {}
     for declaration in policy["versioning"]["files"]:
+        if declaration.get("value") in COUNTERS:
+            # A counter is skipped before its placeholder is read: a numeric
+            # counter (an integer build number) cannot carry the string stand-in
+            # its placeholder function returns, and this command never allocates
+            # a number, so the committed value is left exactly as it is.
+            continue
         name = declaration["path"]
         raw = version_plan._path(Path(root), name).read_bytes()
         expected = placeholder(declaration)
         checked, old = version_plan._edit(raw, declaration, expected)
         require(checked == raw and len(old) >= 1 and all(value == expected for value in old),
                 f"Committed version input must carry the placeholder {expected}: {name}")
-        if declaration.get("value") in COUNTERS:
-            continue
         edited, _ = version_plan._edit(raw, declaration, str(base))
         if edited != raw:
             result[name] = edited

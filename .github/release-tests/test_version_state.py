@@ -298,6 +298,28 @@ class VersionStateTests(unittest.TestCase):
         with self.assertRaisesRegex(version_state.VersionStateError, "placeholder"):
             version_state.materialize(root, self.counter_policy())
 
+    def test_materialize_leaves_a_numeric_counter_as_committed(self):
+        # A JSON build counter is an integer, so the string stand-in its own
+        # placeholder function returns cannot be written over it; materialize must
+        # skip the counter rather than refuse the tree.
+        files = [
+            {"path": "package.json", "format": "json", "field": "version", "value": "package"},
+            {"path": "android/version.json", "format": "json", "field": "versionName", "value": "package"},
+            {"path": "android/version.json", "format": "json", "field": "versionCode", "value": "build"},
+        ]
+        declarations = policy(files=files)
+        root = self.tree()
+        (root / "android").mkdir()
+        (root / "android" / "version.json").write_text(
+            json.dumps({"versionName": "0.0.0-state", "versionCode": 10153}) + "\n"
+        )
+        self.assertEqual(
+            version_state.materialize(root, declarations),
+            {"version": "1.2.3", "inputs": ["android/version.json", "package.json"]},
+        )
+        written = json.loads((root / "android" / "version.json").read_text())
+        self.assertEqual(written, {"versionName": "1.2.3", "versionCode": 10153})
+
     def test_materialize_refuses_a_tree_that_already_carries_the_base(self):
         root = self.tree(placeholders=False)
         with self.assertRaisesRegex(version_state.VersionStateError, "placeholder"):

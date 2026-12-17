@@ -362,9 +362,89 @@ def split_receipts(receipts: list[dict]) -> tuple[list[dict], list[dict]]:
     return [r for r in receipts if r not in validation], validation
 
 
+# A private pool runner commonly refuses root: a job started with the
+# `no new privileges` flag cannot escalate, so `sudo -n` exits before the
+# command it was asked to run. An unprivileged user namespace needs no
+# privilege at all, so the builder probes both wrappers and only runs
+# unisolated when neither can be established.
+ISOLATION_MODES = ("sudo", "user")
+UNISOLATED_NOTE = ("fuzz: no network namespace available on this runner (sudo and unprivileged user "
+                   "namespaces are both refused); the command ran without network isolation\n")
+SANDBOX_MARKERS = ("sudo:", "unshare:")
+_ISOLATION: dict[str, str] = {}
+
+
+def isolation_prefix(mode: str) -> list[str]:
+    """The executable prefix one isolation mode uses, with the caller's own ids."""
+    if mode == "sudo":
+        return ["sudo", "-n", "unshare", "--net", f"--setgid={os.getgid()}",
+                f"--setuid={os.getuid()}", "--"]
+    return ["unshare", "--net", "--map-root-user", "--"]
+
+
+def isolation_mode() -> str:
+    """Report the namespace wrapper this runner can establish: sudo, user, or none.
+
+    Each wrapper is probed as the exact prefix a command will run under, so a
+    probe that passes is a prefix that works and not merely a binary that exists.
+    """
+    if "mode" not in _ISOLATION:
+        _ISOLATION["mode"] = "none"
+        for mode in ISOLATION_MODES:
+            try:
+                # Reviewed literal probe; it establishes a namespace and exits.
+                probe = [*isolation_prefix(mode), "/bin/true"]
+                code = subprocess.run(probe, capture_output=True, timeout=30).returncode  # nosec B603
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+            if code == 0:
+                _ISOLATION["mode"] = mode
+                break
+    return _ISOLATION["mode"]
+
+
+def isolated_argv(executable: str, arguments: list[str], environment: list[str]) -> tuple[list[str], str | None]:
+    """Wrap one reviewed command in whatever network isolation this runner allows."""
+    mode = isolation_mode()
+    tail = ["/usr/bin/env", "-i", *environment, "GOMEMLIMIT=1536MiB", executable, *arguments]
+    if mode != "none":
+        # The privileged wrapper drops back to the caller inside the namespace; a
+        # user namespace maps only the caller, so it has no uid to change.
+        return [*isolation_prefix(mode), *tail], None
+    return tail, UNISOLATED_NOTE
+
+
+def failure_detail(log: Path, limit: int = 400) -> str:
+    """The command's own last output, so a failure names its cause and not its symptom."""
+    try:
+        lines = [line.strip() for line in log.read_text(errors="replace").splitlines() if line.strip()]
+    except OSError:
+        return ""
+    return " / ".join(lines[-3:])[:limit]
+
+
+def detail_suffix(log: Path) -> str:
+    detail = failure_detail(log)
+    return f": {detail}" if detail else ""
+
+
+def isolated_failure(message: str, log: Path) -> ValueError:
+    """Name the sandbox when the wrapper, not the command, is what failed.
+
+    A refused `sudo` or `unshare` writes its own diagnostic and the command never
+    starts, so reporting it as a command failure sends the reader after a cause
+    that was never reached.
+    """
+    detail = failure_detail(log)
+    if detail.startswith(SANDBOX_MARKERS):
+        raise ValueError(f"Fuzz sandbox could not be entered: {detail}")
+    return ValueError(message + (f": {detail}" if detail else ""))
+
+
 def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated: bool) -> tuple[int, float]:
     # Build commands are reviewed source; do not interpolate them into a shell.
     command = reviewed_argv(command)
+    note = None
     if isolated:
         # Preserve the venv entry point: resolving its symlink selects the base
         # interpreter and silently discards pyvenv.cfg and installed packages.
@@ -375,11 +455,12 @@ def execute(command: list[str], cwd: Path, output: Path, timeout: int, isolated:
             "PATH", "HOME", "GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOTOOLCHAIN",
             "RUSTUP_HOME", "CARGO_HOME", "LD_LIBRARY_PATH", "PYTHONPATH", "JAVA_HOME",
         ) if key in os.environ]
-        command = ["sudo", "-n", "unshare", "--net", f"--setgid={os.getgid()}",
-                   f"--setuid={os.getuid()}", "--", "/usr/bin/env", "-i", *environment,
-                   "GOMEMLIMIT=1536MiB", executable, *command[1:]]
+        command, note = isolated_argv(executable, list(command[1:]), environment)
     start = time.monotonic()
     with output.open("wb") as log:
+        if note:
+            log.write(note.encode())
+            log.flush()
         # The default-branch manifest supplies reviewed argv; campaigns add network isolation.
         process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # nosec B603
         try:
@@ -506,7 +587,7 @@ def replay_python_target(root: Path, output: Path, target: dict, deadline: float
     code, _ = bounded_preflight(command, confined(root, target.get("cwd", ".")),
                                target_dir / RUN_LOG, 90, True, deadline)
     if code or not report_path.is_file():
-        raise ValueError(f"Deterministic Python preflight failed: {target['name']}")
+        raise isolated_failure(f"Deterministic Python preflight failed: {target['name']}", target_dir / RUN_LOG)
     metrics = engine_metrics("atheris", (target_dir / RUN_LOG).read_text(errors="replace"))
     if not metrics["executions"]:
         raise ValueError(f"Python preflight requires positive engine execution metrics: {target['name']}")
@@ -525,10 +606,10 @@ def preflight_python(root: Path, output: Path, data: dict, deadline: float) -> l
         interpreter = target["command"][0]
         key = (str(cwd), interpreter)
         if key not in interpreters:
-            code, _ = bounded_preflight([interpreter, "-m", "pip", "check"], cwd,
-                                        output / f"pip-check-{len(interpreters)}.log", 60, True, deadline)
+            check_log = output / f"pip-check-{len(interpreters)}.log"
+            code, _ = bounded_preflight([interpreter, "-m", "pip", "check"], cwd, check_log, 60, True, deadline)
             if code:
-                raise ValueError("Fuzz dependency environment failed pip check")
+                raise isolated_failure("Fuzz dependency environment failed pip check", check_log)
             interpreters.add(key)
         proofs.append(replay_python_target(root, output, target, deadline))
     return proofs
@@ -549,16 +630,21 @@ def run_preflight(root: Path, output: Path, data: dict, *, setup: bool) -> dict:
     deadline = time.monotonic() + 240
     if setup and data["language"] == "python":
         for index, command in enumerate(data["setup"]):
-            code, _ = bounded_preflight(command, root, output / f"setup-{index}.log", 180, False, deadline)
+            setup_log = output / f"setup-{index}.log"
+            code, _ = bounded_preflight(command, root, setup_log, 180, False, deadline)
             if code:
-                raise ValueError(f"Preflight dependency setup {index} failed with {code}")
-    evidence = {"python_targets": [], "commands": len(data.get("preflight", []))}
+                raise ValueError(f"Preflight dependency setup {index} failed with {code}" + detail_suffix(setup_log))
+    # A preflight that ran without a namespace still checked what its gate is for,
+    # so it is recorded rather than refused; the release evidence is not.
+    evidence = {"python_targets": [], "commands": len(data.get("preflight", [])),
+                "network_isolation": isolation_mode()}
     if data["language"] == "python":
         evidence["python_targets"] = preflight_python(root, output, data, deadline)
     for index, command in enumerate(data.get("preflight", [])):
-        code, _ = bounded_preflight(command, root, output / f"command-{index}.log", 90, True, deadline)
+        command_log = output / f"command-{index}.log"
+        code, _ = bounded_preflight(command, root, command_log, 90, True, deadline)
         if code:
-            raise ValueError(f"Deterministic preflight command {index} failed with {code}")
+            raise isolated_failure(f"Deterministic preflight command {index} failed with {code}", command_log)
     (output / "preflight-report.json").write_text(json.dumps(evidence, indent=2) + "\n")
     return evidence
 
@@ -571,6 +657,11 @@ def campaign(root: Path, output: Path, evidence_mode: str = "release") -> None:
                    os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
     data = manifest(root)
     validate_python_preflight(data)
+    # Release evidence states that the campaign ran without networking, so a
+    # runner that cannot enter a namespace must refuse rather than report it.
+    if evidence_mode == "release" and isolation_mode() == "none":
+        raise ValueError("Fuzz campaigns require a network namespace and this runner permits none: "
+                         "neither sudo unshare nor an unprivileged user namespace could be entered")
     # Fixed read-only Git query using the runner's selected toolchain.
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()  # nosec B603, B607
     if actual != os.environ["GITHUB_SHA"]:
@@ -589,14 +680,16 @@ def campaign(root: Path, output: Path, evidence_mode: str = "release") -> None:
     }
     try:
         for index, command in enumerate(data["setup"]):
-            code, _ = execute(command, root, output / f"setup-{index}.log", 600, False)
+            setup_log = output / f"setup-{index}.log"
+            code, _ = execute(command, root, setup_log, 600, False)
             if code:
-                raise ValueError(f"Fuzz build/setup {index} failed with {code}")
+                raise ValueError(f"Fuzz build/setup {index} failed with {code}" + detail_suffix(setup_log))
         report["preflight"] = run_preflight(root, output / "preflight", data, setup=False)
         for target in data["targets"]:
             report["targets"].append(run_target(root, output, target, go_version_file=data.get("go-version-file")))
-        if any(t["exit_code"] for t in report["targets"]):
-            raise ValueError("One or more fuzz targets failed; inspect diagnostics")
+        failed = [t["name"] for t in report["targets"] if t["exit_code"]]
+        if failed:
+            raise isolated_failure(f"Fuzz targets failed: {', '.join(failed)}", output / failed[0] / RUN_LOG)
         report["status"] = "passed"
     finally:
         (output / REPORT).write_text(json.dumps(report, indent=2) + "\n")
