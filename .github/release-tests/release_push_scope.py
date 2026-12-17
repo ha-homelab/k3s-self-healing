@@ -112,13 +112,15 @@ def validate_workflow(policy, workflow):
             'args=()\nif [[ "$FORCE_FULL" == true ]]; then args+=(--force); fi\n'
             'python3 scripts/change_scope.py "${args[@]}" '
             '--documentation-paths-json "$DOCUMENTATION_PATHS" '
-            '--required-paths-json "$REQUIRED_PATHS"\n'
+            '--required-paths-json "$REQUIRED_PATHS" '
+            '--platform-paths-json "$PLATFORM_PATHS"\n'
         )
         or any(key in classifiers[0] for key in ("if", "continue-on-error"))
         or scope.get("outputs")
         != {
             "run": "${{ steps.scope.outputs.run }}",
             "reason": "${{ steps.scope.outputs.reason }}",
+            "platform": "${{ steps.scope.outputs.platform }}",
         }
         or any(key in scope for key in ("if", "continue-on-error"))
         or prepare.get("needs") != "scope"

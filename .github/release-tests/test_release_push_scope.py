@@ -128,13 +128,15 @@ def admitted_workflow(build="${{ steps.metadata.outputs.build }}"):
                             'args=()\nif [[ "$FORCE_FULL" == true ]]; then args+=(--force); fi\n'
                             'python3 scripts/change_scope.py "${args[@]}" '
                             '--documentation-paths-json "$DOCUMENTATION_PATHS" '
-                            '--required-paths-json "$REQUIRED_PATHS"\n'
+                            '--required-paths-json "$REQUIRED_PATHS" '
+                            '--platform-paths-json "$PLATFORM_PATHS"\n'
                         ),
                     }
                 ],
                 "outputs": {
                     "run": "${{ steps.scope.outputs.run }}",
                     "reason": "${{ steps.scope.outputs.reason }}",
+                    "platform": "${{ steps.scope.outputs.platform }}",
                 },
             },
             "prepare": {
