@@ -27,7 +27,7 @@
   "versioning": {
     "schema": 1,
     "promotion": "promote-bytes",
-    "toolkit_revision": "83e3e723ee230c485d745bda3e75fcbd4d3eb8aa",
+    "toolkit_revision": "5dbab6f5e4fcc9dc50821e250acc51cb266e131d",
     "files": [
       {
         "path": "SOURCE_VERSION",
@@ -48,7 +48,7 @@
     ]
   },
   "fuzzing": {
-    "toolkit_ref": "83e3e723ee230c485d745bda3e75fcbd4d3eb8aa"
+    "toolkit_ref": "5dbab6f5e4fcc9dc50821e250acc51cb266e131d"
   },
   "release_contract_python": "3.14",
   "change_scope": {
