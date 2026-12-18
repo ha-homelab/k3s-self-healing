@@ -48,6 +48,33 @@ async def cancel_test_task(task, timeout=5):
         task.result()
 
 
+def deadline_after_condition(real_launch, observed, message: str, budget: float,
+                             clock: dict | None = None):
+    """Start the caller deadline once the condition the case is about holds.
+
+    These cases assert what a deadline does while a child is already running and
+    has already written to its pipes. Starting the clock at launch instead makes
+    them assert how fast an interpreter starts on the runner, which is how a
+    loaded shared machine reddened them; the supervisor keeps a budget it cannot
+    reach and the caller's short deadline is handed to the run afterwards.
+    """
+
+    def launch(*args, **kwargs):
+        kwargs["timeout"] = 60
+        supervised = real_launch(*args, **kwargs)
+        deadline = time.monotonic() + 15
+        while not observed() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not observed():
+            raise AssertionError(message)
+        supervised.deadline = time.monotonic() + budget
+        if clock is not None:
+            clock["started"] = supervised.deadline - budget
+        return supervised
+
+    return launch
+
+
 def descendant_pipe_fixture(directory: str, after_start: str) -> tuple[Path, Path, Path, str]:
     """Build one child fixture whose descendant inherits the captured pipes."""
     root = Path(directory)
@@ -140,14 +167,27 @@ class AsyncProcessTests(unittest.TestCase):
 
     def test_timeout_preserves_partial_stdout_and_stderr(self):
         script = (
-            "import sys,time; "
+            "from pathlib import Path; import sys,time; "
             "print('ready', flush=True); print('detail', file=sys.stderr, flush=True); "
             "time.sleep(60)"
         )
-        with self.assertRaises(async_process.ProcessTimeout) as raised:
-            async_process.run_process(
-                [sys.executable, "-c", script], timeout=0.2, text=True,
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "partial-output-written"
+            script = script.replace(
+                "time.sleep(60)", f"Path({str(ready)!r}).write_text('ready'); time.sleep(60)"
             )
+
+            with patch.object(
+                async_process, "_launch_supervised_process",
+                side_effect=deadline_after_condition(
+                    async_process._launch_supervised_process,
+                    lambda: ready.exists(), "child never flushed its partial output", 0.2,
+                ),
+            ):
+                with self.assertRaises(async_process.ProcessTimeout) as raised:
+                    async_process.run_process(
+                        [sys.executable, "-c", script], timeout=0.2, text=True,
+                    )
         self.assertEqual(raised.exception.stdout, "ready\n")
         self.assertEqual(raised.exception.stderr, "detail\n")
 
@@ -220,10 +260,18 @@ class AsyncProcessTests(unittest.TestCase):
             started, pid_file, survived, parent = descendant_pipe_fixture(
                 directory, "time.sleep(60)",
             )
-            start_time = time.monotonic()
-            with self.assertRaises(async_process.ProcessTimeout):
-                async_process.run_process([sys.executable, "-c", parent], timeout=0.5)
-            self.assertLess(time.monotonic() - start_time, 5)
+            clock = {}
+            with patch.object(
+                async_process, "_launch_supervised_process",
+                side_effect=deadline_after_condition(
+                    async_process._launch_supervised_process,
+                    started.exists, "test descendant did not start before timeout", 0.5,
+                    clock=clock,
+                ),
+            ):
+                with self.assertRaises(async_process.ProcessTimeout):
+                    async_process.run_process([sys.executable, "-c", parent], timeout=0.5)
+            self.assertLess(time.monotonic() - clock["started"], 5)
             self.assertTrue(started.exists(), "test descendant did not start before timeout")
             self.assert_process_stopped(pid_file)
             self.assertFalse(survived.exists(), "descendant kept running after parent timeout")
@@ -276,8 +324,15 @@ class AsyncProcessTests(unittest.TestCase):
                 f"started=Path({str(started)!r}); "
                 "exec('while not started.exists(): time.sleep(.005)'); time.sleep(60)"
             )
-            with self.assertRaises(async_process.ProcessTimeout):
-                async_process.run_process([sys.executable, "-c", leader], timeout=0.3)
+            with patch.object(
+                async_process, "_launch_supervised_process",
+                side_effect=deadline_after_condition(
+                    async_process._launch_supervised_process,
+                    pid_file.exists, "descendant never wrote its pid", 0.3,
+                ),
+            ):
+                with self.assertRaises(async_process.ProcessTimeout):
+                    async_process.run_process([sys.executable, "-c", leader], timeout=0.3)
             self.assert_process_stopped(pid_file)
             self.assertFalse(survived.exists(), "descendant ran after completion cleanup")
 
@@ -949,13 +1004,50 @@ class AsyncProcessTests(unittest.TestCase):
             sleeps.append(duration)
             return real_sleep(duration)
 
-        with patch.object(async_process.time, "sleep", side_effect=observed_sleep):
-            result = async_process.run_process(
-                [sys.executable, "-c", "import os,time; os.close(1); os.close(2); time.sleep(.08)"],
-                timeout=2,
-            )
+        class UnreapedProcess:
+            """A leader the loop can neither select on nor see as reaped."""
+
+            pid = 4242
+
+            def __init__(self):
+                self.returncode = None
+
+            def wait(self, timeout=None):
+                self.returncode = -signal.SIGKILL
+                return self.returncode
+
+        selector = async_process.selectors.DefaultSelector()
+        state = async_process._OwnedProcessState(
+            process=UnreapedProcess(),
+            command=("/bin/true",),
+            selector=selector,
+            opened_streams=[],
+            captured={"stdout": bytearray(), "stderr": bytearray()},
+            input_view=memoryview(b""),
+            max_output_bytes=1024,
+            text=False,
+            timeout=10,
+            deadline=None,
+            cancel_event=None,
+            target_returncode=0,
+            supervisor_signaled=True,
+        )
+        # The window is the one the loop must wait out: every captured pipe is
+        # closed, so there is nothing to select on, and the leader is not yet
+        # reaped. Winning that race against a real child is what made this case
+        # red on a loaded runner, so the state is driven directly instead.
+        reaped = iter((False, False, True))
+        try:
+            with (
+                patch.object(async_process, "_process_has_exited",
+                             side_effect=lambda process: next(reaped)),
+                patch.object(async_process.time, "sleep", side_effect=observed_sleep),
+            ):
+                result = async_process._drive_owned_process(state)
+        finally:
+            selector.close()
         self.assertEqual(result.returncode, 0)
-        self.assertTrue(sleeps, "empty selector loop spun without sleeping")
+        self.assertEqual(len(sleeps), 2, "empty selector loop spun without sleeping")
 
 
 class GroupSignalClearingTests(unittest.TestCase):

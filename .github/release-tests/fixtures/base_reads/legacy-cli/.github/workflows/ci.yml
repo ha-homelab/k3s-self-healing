@@ -1,0 +1,14 @@
+name: CI
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+jobs:
+  release-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the committed base
+        run: |
+          python3 -m version_plan check-base
