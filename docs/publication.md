@@ -41,11 +41,19 @@ Home Assistant container images, Python dependencies and the Helm chart remain
 explicitly versioned dependencies. Their updates require separate review and
 tests; editing a local HA package does not update those runtime dependencies.
 
-`publication.json` explicitly lists every approved source file. `tools/validate.py`
-rejects inventory drift, symlinks, unreviewed binaries and common identifiers.
+Two lists own the source files, and neither stands in for the other.
+`publication.json` explicitly lists every approved hand-authored file: a person
+reviewed it for publication. `.github/toolkit-render.json` is the render's own
+record of the revision it delivered and the sha256 of every file it wrote, and a
+rendered path is approved by that record alone - a file counts as delivered only
+while this tree carries the bytes the record states, so an edited, renamed or
+absent one falls back to the inventory, which is where an unrecorded change has
+to be approved. `tools/validate.py` rejects both kinds of drift by name, plus
+symlinks, unreviewed binaries and common identifiers, over both lists.
 `tools/package_release.py` checks a clean commit and writes a deterministic source
-archive with normalized ownership and timestamps. It never adds ignored local
-profiles, Git metadata, container caches or files discovered outside the list.
+archive with normalized ownership and timestamps, holding every published path.
+It never adds ignored local profiles, Git metadata, container caches or files
+discovered outside those lists.
 
 Before each release, run the privacy checker, a secret scanner, the test suites
 and a manual review of identifiers and context. Inspect the final archive, not

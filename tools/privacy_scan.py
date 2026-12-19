@@ -3,8 +3,12 @@
 import argparse
 import ipaddress
 import json
+import sys
 from pathlib import Path
 import re
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import publication
 
 PATTERNS = {
     'phone': re.compile(r'(?<!\w)\+\d[\d ()-]{8,}\d|\(\d{3}\)\s*\d{3}[- ]\d{4}'),
@@ -68,12 +72,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', nargs='?', type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
-    files = json.loads((args.root / 'publication.json').read_text())['files']
+    files = publication.published(args.root)
     result = scan(args.root, files)
     if result:
         print(json.dumps(result, indent=2))
         raise SystemExit(1)
-    print(f'Privacy patterns passed for {len(files)} approved files; manual contextual review is also required.')
+    print(f'Privacy patterns passed for {len(files)} published files; manual contextual review is also required.')
 
 
 if __name__ == '__main__':
