@@ -562,10 +562,13 @@ class WholeReadRecoveryTests(unittest.TestCase):
                 self.assertEqual(run.call_count, expected_calls)
 
     def test_repeated_asset_timeouts_are_bounded(self):
-        with patch.object(rc, "run_process", side_effect=subprocess.TimeoutExpired(
-                ["gh"], 120, output=b"partial")) as run, patch.object(rc.time, "sleep") as sleep:
-            with self.assertRaises(rc.GitHubError):
-                self.gh.binary("releases/assets/7")
+        with (
+            patch.object(rc, "run_process", side_effect=subprocess.TimeoutExpired(
+                ["gh"], 120, output=b"partial")) as run,
+            patch.object(rc.time, "sleep") as sleep,
+            self.assertRaises(rc.GitHubError),
+        ):
+            self.gh.binary("releases/assets/7")
         self.assertEqual(run.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertTrue(all(x.kwargs["timeout"] == 120 for x in run.call_args_list))
@@ -713,9 +716,11 @@ class WholeReadRecoveryTests(unittest.TestCase):
 
     def test_create_response_output_limit_is_reconciliable_ambiguity(self):
         gh = rc.GitHub(REPO)
-        with patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("too large")) as post:
-            with self.assertRaises(rc.AmbiguousCreate):
-                gh.create_release_once({"tag_name": RC_TAG})
+        with (
+            patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("too large")) as post,
+            self.assertRaises(rc.AmbiguousCreate),
+        ):
+            gh.create_release_once({"tag_name": RC_TAG})
         post.assert_called_once()
 
     def test_paginated_response_must_reach_advertised_terminal_page(self):
@@ -724,9 +729,11 @@ class WholeReadRecoveryTests(unittest.TestCase):
             link=b'<https://api.github.com/repos/example/project/releases?per_page=100&page=2>; rel=next',
         )
         github = rc.GitHub(REPO)
-        with patch.object(rc, "run_process", return_value=first):
-            with self.assertRaisesRegex(rc.GitHubError, "before the advertised terminal page"):
-                github.pages("releases")
+        with (
+            patch.object(rc, "run_process", return_value=first),
+            self.assertRaisesRegex(rc.GitHubError, "before the advertised terminal page"),
+        ):
+            github.pages("releases")
 
     def test_paginated_response_accepts_unquoted_next_when_followed(self):
         first = http_response(
@@ -743,11 +750,13 @@ class WholeReadRecoveryTests(unittest.TestCase):
         first = http_response(stdout=b'[{"id":1}]').stdout
         second = http_response(stdout=b'[{"id":2}]').stdout
         github = rc.GitHub(REPO)
-        with patch.object(rc, "run_process", return_value=subprocess.CompletedProcess(
-            [], 0, first + b"\n" + second, b"",
-        )):
-            with self.assertRaisesRegex(rc.GitHubError, "unadvertised response page"):
-                github.pages("releases")
+        with (
+            patch.object(rc, "run_process", return_value=subprocess.CompletedProcess(
+                [], 0, first + b"\n" + second, b"",
+            )),
+            self.assertRaisesRegex(rc.GitHubError, "unadvertised response page"),
+        ):
+            github.pages("releases")
 
 
 
@@ -851,9 +860,10 @@ class AssetStreamCleanupTests(unittest.TestCase):
         with (
             patch.object(rc, "_process_has_exited", return_value=True) as observe,
             patch.object(rc.time, "monotonic", side_effect=(0, 2)),
+
+            self.assertRaises(subprocess.TimeoutExpired),
         ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                rc._wait_for_asset_process(process, output, command, deadline=1)
+            rc._wait_for_asset_process(process, output, command, deadline=1)
         observe.assert_called_once_with(process)
         self.assertFalse(process.wait_called, "deadline-crossing decision reaped the leader")
 
@@ -870,9 +880,10 @@ class AssetStreamCleanupTests(unittest.TestCase):
                 with (
                     patch.object(rc, "_require_nonreaping_wait_support", side_effect=NotImplementedError),
                     patch.object(rc.subprocess, "Popen") as popen,
+
+                    self.assertRaises(NotImplementedError),
                 ):
-                    with self.assertRaises(NotImplementedError):
-                        rc._stream_asset([sys.executable, "-c", "pass"], writer)
+                    rc._stream_asset([sys.executable, "-c", "pass"], writer)
                 popen.assert_not_called()
 
     @unittest.skipUnless(os.name == "posix", "process stream groups require POSIX")
@@ -1220,9 +1231,11 @@ class JobPaginationTests(unittest.TestCase):
         jobs[-1]["conclusion"] = "failure"
         github = rc.GitHub(REPO)
         run_payload = run()
-        with patch.object(rc, "run_process", return_value=self.response(jobs)):
-            with self.assertRaisesRegex(rc.ReleaseError, "successful, completed Release gate"):
-                rc.validate_run(github, run_payload, {"default_branch": "main"}, SHA, 1, completed=True)
+        with (
+            patch.object(rc, "run_process", return_value=self.response(jobs)),
+            self.assertRaisesRegex(rc.ReleaseError, "successful, completed Release gate"),
+        ):
+            rc.validate_run(github, run_payload, {"default_branch": "main"}, SHA, 1, completed=True)
 
     def test_later_page_failure_discards_partial_jobs_before_retry(self):
         failed = http_response(502)
@@ -1621,17 +1634,22 @@ class PortableCheckoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repository = Path(directory)
             expected = self._commit(repository)
-            with patch.object(
-                rc, "run_process", side_effect=NotImplementedError("posix only"),
-            ), patch.object(rc, "resolve_executable", side_effect=lambda name: name):
-                with contextlib.chdir(repository):
-                    self.assertEqual(rc.checked_out_sha(), expected)
+            with (
+                patch.object(
+                    rc, "run_process", side_effect=NotImplementedError("posix only"),
+                ),
+                patch.object(rc, "resolve_executable", side_effect=lambda name: name),
+                contextlib.chdir(repository),
+            ):
+                self.assertEqual(rc.checked_out_sha(), expected)
 
     def test_checked_out_sha_rejects_a_directory_outside_a_repository(self):
         """A checkout that is not a Git work tree still fails loudly."""
-        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
-            with self.assertRaises(rc.ReleaseError):
-                rc.checked_out_sha()
+        with (
+            tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory),
+            self.assertRaises(rc.ReleaseError),
+        ):
+            rc.checked_out_sha()
 
 
 class ReleaseControlTests(unittest.TestCase):
@@ -1891,11 +1909,13 @@ class ReleaseControlTests(unittest.TestCase):
             events.append(f"publisher-{current['status']}")
             rc.require_active_attempt(current, publisher)
 
-        with patch.object(gh, "pages", side_effect=mutate_after_final_order_read):
-            with self.assertRaisesRegex(rc.ReleaseError, "not active"):
-                rc._begin_promotion_publication(
-                    gh, {"version_plan": plan}, 100, confirm_active_attempt,
-                )
+        with (
+            patch.object(gh, "pages", side_effect=mutate_after_final_order_read),
+            self.assertRaisesRegex(rc.ReleaseError, "not active"),
+        ):
+            rc._begin_promotion_publication(
+                gh, {"version_plan": plan}, 100, confirm_active_attempt,
+            )
 
         self.assertEqual(order_reads, 2)
         self.assertEqual(events, ["order-read-1", "order-read-2", "publisher-completed"])
@@ -1942,9 +1962,10 @@ class ReleaseControlTests(unittest.TestCase):
             }),
             patch.object(self.gh, "api", side_effect=cancel_before_confirm_publish),
             patch.object(self.gh, "pages", side_effect=active_job),
+
+            self.assertRaisesRegex(rc.ReleaseError, "not active"),
         ):
-            with self.assertRaisesRegex(rc.ReleaseError, "not active"):
-                rc.promote(self.args)
+            rc.promote(self.args)
 
         self.assertGreaterEqual(attempt_reads, 3)
         stable = next(item for item in self.gh.releases.values()
@@ -2587,9 +2608,11 @@ class WorkflowPublicationTests(unittest.TestCase):
                         raise failure
                     return original(path, method, body)
 
-                with patch.object(self.gh, "api", side_effect=failed_directory):
-                    with self.assertRaises(rc.GitHubError):
-                        rc.check_workflow_publication(self.gh, SHA)
+                with (
+                    patch.object(self.gh, "api", side_effect=failed_directory),
+                    self.assertRaises(rc.GitHubError),
+                ):
+                    rc.check_workflow_publication(self.gh, SHA)
                 self.assertEqual(self.gh.writes, [])
 
     def test_branch_change_during_workflow_lookup_is_rejected(self):
@@ -2602,17 +2625,21 @@ class WorkflowPublicationTests(unittest.TestCase):
                 self.gh.default_head = "d" * 40
             return result
 
-        with patch.object(self.gh, "api", side_effect=advanced):
-            with self.assertRaisesRegex(rc.ReleaseError, "changed during publication"):
-                rc.check_workflow_publication(self.gh, SHA)
+        with (
+            patch.object(self.gh, "api", side_effect=advanced),
+            self.assertRaisesRegex(rc.ReleaseError, "changed during publication"),
+        ):
+            rc.check_workflow_publication(self.gh, SHA)
         self.assertEqual(self.gh.writes, [])
 
     def test_environment_flag_alone_does_not_authorize_historical_workflows(self):
         """Only the successful token probe can grant the existing exception."""
         self.gh.github_directories[self.gh.default_head][0]["sha"] = "d" * 40
-        with patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"}):
-            with self.assertRaisesRegex(rc.ReleaseError, "workflows differ"):
-                rc.check_workflow_publication(self.gh, SHA)
+        with (
+            patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": "true"}),
+            self.assertRaisesRegex(rc.ReleaseError, "workflows differ"),
+        ):
+            rc.check_workflow_publication(self.gh, SHA)
         self.assertEqual(self.gh.writes, [])
 
     def test_publish_boundary_rechecks_before_creating_a_tag(self):
@@ -2769,13 +2796,14 @@ class TransportTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}),
                 patch.object(rc, "resolve_executable", async_process_module.resolve_executable),
+
+                destination.open("w+b", buffering=0) as output_file,
             ):
-                with destination.open("w+b", buffering=0) as output_file:
-                    writer = rc._AssetWriter(
-                        output_file, destination, expected, rc.DownloadBudget(len(payload)),
-                    )
-                    rc.GitHub(REPO).download_asset("releases/assets/42", writer)
-                    self.assertEqual(writer.identity(), expected)
+                writer = rc._AssetWriter(
+                    output_file, destination, expected, rc.DownloadBudget(len(payload)),
+                )
+                rc.GitHub(REPO).download_asset("releases/assets/42", writer)
+                self.assertEqual(writer.identity(), expected)
 
             self.assertEqual(destination.read_bytes(), payload)
             self.assertEqual(
@@ -2810,16 +2838,17 @@ class TransportTests(unittest.TestCase):
                 patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}),
                 patch.object(rc, "resolve_executable", async_process_module.resolve_executable),
                 patch.object(rc, "ASSET_DOWNLOAD_TIMEOUT", 1.5),
+
+                destination.open("w+b", buffering=0) as output_file,
             ):
-                with destination.open("w+b", buffering=0) as output_file:
-                    writer = rc._AssetWriter(
-                        output_file, destination,
-                        {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
-                        rc.DownloadBudget(len(payload)),
-                    )
-                    github = rc.GitHub(REPO)
-                    with self.assertRaisesRegex(rc.GitHubError, "asset download exceeded"):
-                        github.download_asset("releases/assets/42", writer)
+                writer = rc._AssetWriter(
+                    output_file, destination,
+                    {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+                    rc.DownloadBudget(len(payload)),
+                )
+                github = rc.GitHub(REPO)
+                with self.assertRaisesRegex(rc.GitHubError, "asset download exceeded"):
+                    github.download_asset("releases/assets/42", writer)
             self.assertEqual(calls.read_text().splitlines(), ["call"])
 
     def test_upload_rejects_tags_labels_symlinks_and_unstaged_paths(self):
@@ -3387,11 +3416,12 @@ class TransportTests(unittest.TestCase):
             budget = rc.DownloadBudget(21)
             with (
                 patch.object(rc, "download_asset", side_effect=mutate_during_download),
+
+                self.assertRaisesRegex(rc.ReleaseError, "changed during upload readback"),
             ):
-                with self.assertRaisesRegex(rc.ReleaseError, "changed during upload readback"):
-                    rc.verify_uploaded_asset(
-                        gh, item, asset, budget=budget, expected=expected,
-                    )
+                rc.verify_uploaded_asset(
+                    gh, item, asset, budget=budget, expected=expected,
+                )
 
     def test_reconciliation_local_io_error_is_redacted_and_never_retries(self):
         with tempfile.TemporaryDirectory(prefix="release-versioned-") as temp:
@@ -3854,12 +3884,12 @@ class ExecutingRunStatusTests(unittest.TestCase):
         for delayed_read in ("run", "gate"):
             self.now = 0
 
-            def read_run(_path):
+            def read_run(_path, delayed_read=delayed_read):
                 if delayed_read == "run":
                     self.now = rc.EXECUTING_RUN_WAIT_SECONDS + 1
                 return run(99, False)
 
-            def read_gate(_path, _field):
+            def read_gate(_path, _field, delayed_read=delayed_read):
                 if delayed_read == "gate":
                     self.now = rc.EXECUTING_RUN_WAIT_SECONDS + 1
                 return self.gh.jobs
@@ -4200,28 +4230,32 @@ class SupersededCandidateTests(unittest.TestCase):
             {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "short"}},
         ):
 
-            def malformed(path, method="GET", body=None):
+            def malformed(path, method="GET", body=None, bad_ref=bad_ref):
                 return (
                     bad_ref
                     if path == "git/ref/heads/main"
                     else original(path, method, body)
                 )
 
-            with patch.object(self.gh, "api", side_effect=malformed):
-                with self.assertRaisesRegex(
-                    rc.ReleaseError, "verify current default branch"
-                ):
-                    self.check()
+            with (
+                patch.object(self.gh, "api", side_effect=malformed),
+                self.assertRaisesRegex(
+    rc.ReleaseError, "verify current default branch"
+    ),
+            ):
+                self.check()
         for status in ("diverged", "behind", "identical"):
 
-            def divergent(path, method="GET", body=None):
+            def divergent(path, method="GET", body=None, status=status):
                 if path.startswith("compare/"):
                     return {"status": status, "merge_base_commit": {"sha": SHA}}
                 return original(path, method, body)
 
-            with patch.object(self.gh, "api", side_effect=divergent):
-                with self.assertRaises(rc.ReleaseError):
-                    self.check()
+            with (
+                patch.object(self.gh, "api", side_effect=divergent),
+                self.assertRaises(rc.ReleaseError),
+            ):
+                self.check()
         reads = 0
 
         def changing(path, method="GET", body=None):
@@ -4233,9 +4267,11 @@ class SupersededCandidateTests(unittest.TestCase):
                     result["object"]["sha"] = "c" * 40
             return result
 
-        with patch.object(self.gh, "api", side_effect=changing):
-            with self.assertRaisesRegex(rc.ReleaseError, "changed while verifying"):
-                self.check()
+        with (
+            patch.object(self.gh, "api", side_effect=changing),
+            self.assertRaisesRegex(rc.ReleaseError, "changed while verifying"),
+        ):
+            self.check()
 
     def test_default_branch_rename_does_not_skip_against_an_old_branch(self):
         original = self.gh.api
@@ -4246,9 +4282,11 @@ class SupersededCandidateTests(unittest.TestCase):
                 value["default_branch"] = "renamed"
             return value
 
-        with patch.object(self.gh, "api", side_effect=renamed):
-            with self.assertRaisesRegex(rc.ReleaseError, "Default branch changed"):
-                self.check()
+        with (
+            patch.object(self.gh, "api", side_effect=renamed),
+            self.assertRaisesRegex(rc.ReleaseError, "Default branch changed"),
+        ):
+            self.check()
 
     def test_unknown_api_response_and_errors_do_not_become_success(self):
         original = self.gh.api
@@ -4258,17 +4296,21 @@ class SupersededCandidateTests(unittest.TestCase):
             {"total_count": 101, "workflow_runs": [self.successor]},
         ):
 
-            def invalid(path, method="GET", body=None):
+            def invalid(path, method="GET", body=None, response=response):
                 if path.startswith("actions/workflows/"):
                     return response
                 return original(path, method, body)
 
-            with patch.object(self.gh, "api", side_effect=invalid):
-                with self.assertRaises(rc.ReleaseError):
-                    self.check()
-        with patch.object(self.gh, "api", side_effect=rc.GitHubError("HTTP 403")):
-            with self.assertRaises(rc.GitHubError):
+            with (
+                patch.object(self.gh, "api", side_effect=invalid),
+                self.assertRaises(rc.ReleaseError),
+            ):
                 self.check()
+        with (
+            patch.object(self.gh, "api", side_effect=rc.GitHubError("HTTP 403")),
+            self.assertRaises(rc.GitHubError),
+        ):
+            self.check()
 
     def test_narrow_transport_accepts_only_the_fixed_successor_query(self):
         client = rc.GitHub(REPO)
@@ -4590,10 +4632,16 @@ class CurrentAttemptFreshnessTests(unittest.TestCase):
         for bad in [None, '', 0, '2026-11-03T02:00:00', '2026-99-03T02:00:00Z', '2026-11-03T02:00:00+00:60', '2026-11-03T02:00:00+24:00', 'now']:
             for target, key in [('detail', 'run_started_at'), ('job', 'started_at'), ('job', 'completed_at'),
                                 ('step', 'started_at'), ('step', 'completed_at')]:
+                detail, job = deepcopy(self.detail), deepcopy(self.job)
+                if target == 'detail':
+                    record = detail
+                elif target == 'job':
+                    record = job
+                else:
+                    record = job['steps'][0]
+                record[key] = bad
+                self.gh.api.return_value = detail
                 with self.subTest(target=target, key=key, bad=bad), self.assertRaises(rc.ReleaseError):
-                    detail, job = deepcopy(self.detail), deepcopy(self.job)
-                    (detail if target == 'detail' else job if target == 'job' else job['steps'][0])[key] = bad
-                    self.gh.api.return_value = detail
                     self.check([job])
         self.gh.api.return_value = self.detail
 
@@ -4788,7 +4836,7 @@ class CheckRunExecutionTests(unittest.TestCase):
         current, job = self.execution()
         for late in ("attempt", "jobs"):
             self.now = 0
-            def read(path):
+            def read(path, late=late):
                 if late == "attempt" and "/attempts/" in path:
                     self.now = 301
                 return current

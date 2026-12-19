@@ -5,6 +5,7 @@
 # fmt: off
 """Release decisions use HTTP headers, including when gh prints hostile prose."""
 
+import functools
 import http.server
 import importlib.util
 import json
@@ -89,9 +90,11 @@ class HTTPTransportTests(unittest.TestCase):
 
     def test_missing_headers_never_fall_back_to_error_prose(self):
         result = subprocess.CompletedProcess([], 1, b'{"errors":"HTTP 404"}', b"gh: HTTP 404")
-        with patch.object(rc, "run_process", return_value=result) as run:
-            with self.assertRaises(rc.GitHubError) as error:
-                self.github.optional("git/ref/tags/v1.2.3")
+        with (
+            patch.object(rc, "run_process", return_value=result) as run,
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            self.github.optional("git/ref/tags/v1.2.3")
         self.assertFalse(error.exception.not_found)
         run.assert_called_once()
 
@@ -99,9 +102,11 @@ class HTTPTransportTests(unittest.TestCase):
         for status, returncode in ((200, 1), (204, 1), (404, 0), (502, 0)):
             with self.subTest(status=status, returncode=returncode):
                 result = subprocess.CompletedProcess([], returncode, wire(status), b"gh: HTTP 404")
-                with patch.object(rc, "run_process", return_value=result) as run:
-                    with self.assertRaises(rc.GitHubError) as error:
-                        self.github.optional("git/ref/tags/v1.2.3")
+                with (
+                    patch.object(rc, "run_process", return_value=result) as run,
+                    self.assertRaises(rc.GitHubError) as error,
+                ):
+                    self.github.optional("git/ref/tags/v1.2.3")
                 self.assertFalse(error.exception.not_found)
                 run.assert_called_once()
 
@@ -133,9 +138,11 @@ class HTTPTransportTests(unittest.TestCase):
         first = paged_wire(200, b'[{"discarded":true}]', next_page=True) + b"\n" + wire(403, b"arbitrary \xff HTTP 404")
         page = json.dumps([{"name": "caf\u00e9\U0001f600", "text": "HTTP/2.0 404 fake\r\n\r\n"}], ensure_ascii=False).encode()
         second = paged_wire(200, page, next_page=True) + b"\n" + paged_wire(200, b'[{"final":true}]', next_page=False)
-        with patch.object(rc, "run_process", return_value=subprocess.CompletedProcess([], 1, first, b"gh: HTTP 404")) as failed:
-            with self.assertRaises(rc.GitHubError) as error:
-                self.github.pages("releases")
+        with (
+            patch.object(rc, "run_process", return_value=subprocess.CompletedProcess([], 1, first, b"gh: HTTP 404")) as failed,
+            self.assertRaises(rc.GitHubError) as error,
+        ):
+            self.github.pages("releases")
         self.assertFalse(error.exception.not_found)
         failed.assert_called_once()
         with patch.object(rc, "run_process", return_value=subprocess.CompletedProcess([], 0, second, b"")) as run:
@@ -164,6 +171,7 @@ class RealGitHubCLITests(unittest.TestCase):
     def test_local_http_status_wins_over_gh_error_rendering(self):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
+                # Silence the stdio log; this fixture serves a local loopback socket only.
                 pass
 
             def do_GET(self):
@@ -226,6 +234,7 @@ class RealGitHubCLITests(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
+                # Silence the stdio log; this fixture serves a local loopback socket only.
                 pass
 
             def do_GET(self):
@@ -263,29 +272,31 @@ class RealGitHubCLITests(unittest.TestCase):
                     "GH_PROMPT_DISABLED": "1",
                     "GODEBUG": "http2client=0",
                 }
-                for path in cases:
-                    def local_run(command, **kwargs):
-                        self.assertIn("--include", command)
-                        self.assertIn("--paginate", command)
-                        self.assertEqual(command[command.index("--jq") + 1], "tojson")
-                        result = real_run(
-                            [actual_gh, *command[1:-1],
-                             f"http://127.0.0.1:{server.server_port}{path}"],
-                            env=environment,
-                            input=kwargs.get("input"),
-                            check=kwargs.get("check", True),
-                            timeout=kwargs["timeout"],
-                            max_output_bytes=kwargs.get("max_output_bytes", 64 * 1024 * 1024),
-                        )
-                        self.assertIn(b"HTTP/1.0 200 OK", result.stdout)
-                        self.assertNotIn(b"HTTP/2.0 404 Not Found", result.stdout)
-                        return result
+                def local_run(command, path, **kwargs):
+                    self.assertIn("--include", command)
+                    self.assertIn("--paginate", command)
+                    self.assertEqual(command[command.index("--jq") + 1], "tojson")
+                    result = real_run(
+                        [actual_gh, *command[1:-1],
+                         f"http://127.0.0.1:{server.server_port}{path}"],
+                        env=environment,
+                        input=kwargs.get("input"),
+                        check=kwargs.get("check", True),
+                        timeout=kwargs["timeout"],
+                        max_output_bytes=kwargs.get("max_output_bytes", 64 * 1024 * 1024),
+                    )
+                    self.assertIn(b"HTTP/1.0 200 OK", result.stdout)
+                    self.assertNotIn(b"HTTP/2.0 404 Not Found", result.stdout)
+                    return result
 
+                for path in cases:
                     client = rc.GitHub("example/project")
                     with (
                         self.subTest(path=path),
                         patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": ""}),
-                        patch.object(rc, "run_process", side_effect=local_run) as run,
+                        patch.object(
+                            rc, "run_process", side_effect=functools.partial(local_run, path=path),
+                        ) as run,
                         self.assertRaises(rc.GitHubError) as error,
                     ):
                         client.pages("releases")
@@ -296,7 +307,9 @@ class RealGitHubCLITests(unittest.TestCase):
                 path = "/normalized"
                 with (
                     patch.dict(os.environ, {"RELEASE_REQUIRE_WORKFLOW_SCOPE": ""}),
-                    patch.object(rc, "run_process", side_effect=local_run),
+                    patch.object(
+                        rc, "run_process", side_effect=functools.partial(local_run, path=path),
+                    ),
                 ):
                     self.assertEqual(
                         rc.GitHub("example/project").pages("releases"),
