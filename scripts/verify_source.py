@@ -2,17 +2,19 @@
 
 import argparse
 import hashlib
-import json
 import subprocess
 import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import publication
+
 
 def verify(archive, root):
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    files = sorted(json.loads((root / "publication.json").read_text())["files"])
+    files = publication.published(root)
     with tempfile.TemporaryDirectory(prefix="public-k3s-source-") as temporary:
         destination = Path(temporary) / "k3s-self-healing"
         with tarfile.open(archive) as package:
@@ -21,7 +23,7 @@ def verify(archive, root):
                 "k3s-self-healing/" + name for name in files
             ]:
                 raise ValueError(
-                    "Archive does not match the approved publication inventory"
+                    "Archive does not match the published file set"
                 )
             for member, name in zip(members, files):
                 content = (root / name).read_bytes()

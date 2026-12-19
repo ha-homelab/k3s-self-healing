@@ -4,11 +4,13 @@ import argparse
 import gzip
 import hashlib
 import io
-import json
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import publication
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,10 +39,15 @@ def require_source(root, base=None, channel=None):
 
 
 def build(root, output, base=None, channel=None):
-    """Package the complete approved inventory with the historical archive layout."""
+    """Package every published path with the historical archive layout.
+
+    That is the reviewed inventory plus the files the render delivered: the
+    archive carries the whole public tree, including the workflows the toolkit
+    rendered into it, which no reviewed list holds.
+    """
     subprocess.run([sys.executable, str(root / 'tools/validate.py')], check=True, cwd=root)
     require_source(root, base, channel)
-    files = json.loads((root / 'publication.json').read_text())['files']
+    files = publication.published(root)
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode='w', format=tarfile.PAX_FORMAT) as archive:
         for name in sorted(files):

@@ -9,7 +9,7 @@ directly in this repository. Review these changes together; no separate source
 checkout or regeneration step is needed. Keep installation-specific values in
 private configuration and use synthetic fixtures for tests.
 
-Use Python 3.14 and the pinned validation requirements. Run `python tools/validate.py --lint`, `python -m unittest discover -s tests`, and the relevant Helm/Kustomize checks described in README.md. A change to the public file inventory must update publication.json deliberately. New functionality requires positive and negative tests; bug fixes require a regression test. Include archive traversal, symlink/race, authorization, interrupted-operation and credential-disclosure cases when affected. Runtime tests use synthetic Home Assistant state in a network-disabled container.
+Use Python 3.14 and the pinned validation requirements. Run `python tools/validate.py --lint`, `python -m unittest discover -s tests`, and the relevant Helm/Kustomize checks described in README.md. A change to a hand-authored public file must update publication.json deliberately; a file the toolkit render delivers is approved by its render record instead, and must never be added to the inventory. New functionality requires positive and negative tests; bug fixes require a regression test. Include archive traversal, symlink/race, authorization, interrupted-operation and credential-disclosure cases when affected. Runtime tests use synthetic Home Assistant state in a network-disabled container.
 
 For new and modified Python code, follow PEP 8: four-space indentation,
 `snake_case` functions/variables, `CapWords` classes and `UPPER_CASE` constants.
