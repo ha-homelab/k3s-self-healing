@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tools"))
 import package_release
+import publication
 import stage_release_assets
 import verify_source
 import version_plan
@@ -27,7 +28,7 @@ class PublicSourcePackageTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="public-source-contract-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        for name in json.loads((ROOT / "publication.json").read_text())["files"]:
+        for name in publication.published(ROOT):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
