@@ -103,7 +103,8 @@ python tools/package_release.py build/k3s-self-healing-source.tar.gz
 ```
 
 Packaging requires a clean commit and an exact match between tracked files and
-`publication.json`. The archive contains no Git directory, user/group names,
+the two lists that own them: `publication.json` for hand-authored files and the
+render's own `.github/toolkit-render.json` for the bytes it delivered. The archive contains no Git directory, user/group names,
 workstation timestamps, private source revision mapping, or runtime data.
 
 Original project code is MIT licensed. See `NOTICE` for upstream dependencies.
