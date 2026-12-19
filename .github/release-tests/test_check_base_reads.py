@@ -26,6 +26,39 @@ PLANNER = (
     "release_control.py",
 )
 MARKER = "# Vendored release toolkit; change the toolkit source, then render again.\n"
+# The two negative examples the contract must catch, written into the copy rather
+# than shipped in the fixture. This fixture is rendered into every consumer under
+# `.github/release-tests/fixtures/`, and the consumer's own release contracts run
+# `check_base_reads.py .` over the whole tree it wrote, so a negative example
+# stored here is a finding on every tree that ships it — the defect named at the
+# fixture's own path, at the line the fixture asserts, before any test runs.
+NEGATIVES = {
+    # The same read as a call, spelled as the planner's own command line.
+    ".github/workflows/ci.yml": """name: CI
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+jobs:
+  release-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the committed base
+        run: |
+          python3 -m version_plan check-base
+""",
+    # The same read behind a wrapper path, where a relative invocation is wrong.
+    "scripts/ci.sh": """#!/usr/bin/env bash
+# Keep local validation and hosted CI on the same frozen dependencies.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+pnpm install --frozen-lockfile
+pnpm test
+python3 "$(dirname "$0")/version_plan.py" check-base
+""",
+}
 
 
 def copy_fixture(temporary):
@@ -33,10 +66,15 @@ def copy_fixture(temporary):
 
     The planner scripts are copied the way the renderer writes them — with the
     vendored marker under the shebang — so the fixture is a consumer tree and not
-    a second copy of this repository.
+    a second copy of this repository. The negative examples are written here for
+    the reason `NEGATIVES` records: the fixture that ships carries no defect.
     """
     root = Path(temporary) / "consumer"
     shutil.copytree(FIXTURE, root)
+    for relative, body in NEGATIVES.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
     for name in PLANNER:
         origin = (ROOT / "scripts" / name).read_text()
         head, _, rest = origin.partition("\n")
@@ -201,6 +239,22 @@ class CommandFormTests(unittest.TestCase):
                 "python3 scripts/version_plan.py check-base\n"
             )
             self.assertEqual(check_base_reads.findings(root), [])
+
+
+class ShippedFixtureTests(unittest.TestCase):
+    """The fixture that ships carries no example of the defect it proves."""
+
+    def test_the_fixture_tree_holds_no_file_a_root_scan_reads(self):
+        """A negative example here is a finding on every tree the render ships.
+
+        The fixture is published under `.github/release-tests/fixtures/` and the
+        consumer's release contracts scan the whole tree, so storing the example
+        as a workflow or a script failed that consumer's own gate — at the path
+        the fixture asserts, before the suite that proves the contract ran.
+        """
+        self.assertEqual(check_base_reads.findings(FIXTURE), [])
+        suffixes = {path.suffix for path in FIXTURE.rglob("*") if path.is_file()}
+        self.assertEqual(suffixes & check_base_reads.SCANNED, set())
 
 
 class LegacyCommandFixtureTests(unittest.TestCase):
