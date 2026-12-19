@@ -153,7 +153,7 @@ def write_staged_files(
     )
     evidence = json.loads(receipt.read_text(encoding="utf-8"))
     evidence["artifact_metadata"] = metadata
-    receipt.write_text(
+    receipt.write_text(  # NOSONAR(S2083) rewrites the receipt this build just wrote inside its own staging directory
         json.dumps(evidence, sort_keys=True, indent=2) + "\n", encoding="utf-8"
     )
 

@@ -237,9 +237,11 @@ class CandidateDownloadTests(unittest.TestCase):
             "Asset supervisor inherited pipes did not reach EOF before cleanup deadline",
         )
 
-        with patch.object(rc, "download_asset", side_effect=denied):
-            with self.assertRaises(rc.ProcessCleanupError) as raised:
-                self.verify(gh)
+        with (
+            patch.object(rc, "download_asset", side_effect=denied),
+            self.assertRaises(rc.ProcessCleanupError) as raised,
+        ):
+            self.verify(gh)
 
         self.assertIs(raised.exception, denied)
         self.assertEqual(gh.writes, [])
@@ -886,9 +888,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         lifecycle.prepare(self.args)
         self.build_current()
         ledger = copy.deepcopy(self.gh.ledger)
-        with patch.object(rc, "verify_required_signatures") as signatures:
-            with self.assertRaisesRegex(ValueError, "missing=.*release-inputs-windows"):
-                lifecycle.publish_versioned(self.args)
+        with (
+            patch.object(rc, "verify_required_signatures") as signatures,
+            self.assertRaisesRegex(ValueError, "missing=.*release-inputs-windows"),
+        ):
+            lifecycle.publish_versioned(self.args)
         signatures.assert_not_called()
         self.assertEqual(self.gh.writes, [])
         self.assertEqual(self.gh.ledger, ledger)
@@ -1313,13 +1317,15 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         snapshot = rc.source_policy_snapshot(self.gh, SHA)
         cleanup_error = rc.ProcessCleanupError("child cleanup was not confirmed")
 
-        with patch.object(
-            lifecycle, "verify_scheduled_reuse", side_effect=cleanup_error,
+        with (
+            patch.object(
+                lifecycle, "verify_scheduled_reuse", side_effect=cleanup_error,
+            ),
+            self.assertRaises(rc.ProcessCleanupError) as raised,
         ):
-            with self.assertRaises(rc.ProcessCleanupError) as raised:
-                lifecycle.scheduled_reuse(
-                    self.gh, info, self.gh.runs[200], snapshot, "1.2.3"
-                )
+            lifecycle.scheduled_reuse(
+                self.gh, info, self.gh.runs[200], snapshot, "1.2.3"
+            )
 
         self.assertIs(raised.exception, cleanup_error)
 
@@ -1350,18 +1356,19 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.qualify_schedule_fixture()
         self.build_schedule()
         self.gh.jobs[0]["conclusion"] = "failure"
-        with patch.object(lifecycle, "scheduled_reuse") as reuse:
-            with self.assertRaisesRegex(rc.ReleaseError, "gate"):
-                lifecycle.publish_versioned(self.args)
+        with (
+            patch.object(lifecycle, "scheduled_reuse") as reuse,
+            self.assertRaisesRegex(rc.ReleaseError, "gate"),
+        ):
+            lifecycle.publish_versioned(self.args)
         reuse.assert_not_called()
 
     def test_invalid_current_build_receipt_cannot_reuse_previous_rc(self):
         self.qualify_schedule_fixture()
         self.build_schedule()
         (Path(self.args.assets) / "app.json").write_bytes(b"changed build")
-        with patch.object(lifecycle, "scheduled_reuse") as reuse:
-            with self.assertRaises(ValueError):
-                lifecycle.publish_versioned(self.args)
+        with patch.object(lifecycle, "scheduled_reuse") as reuse, self.assertRaises(ValueError):
+            lifecycle.publish_versioned(self.args)
         reuse.assert_not_called()
 
     def test_prepare_uses_refreshed_run_after_transient_status(self):
@@ -1640,9 +1647,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                 if not tag_derived:
                     inputs["version"] = "1.2.3"
                 Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps({"inputs": inputs}))
-                with patch.object(lifecycle.client, "next_tag_version", return_value="1.2.3") as resolve:
-                    with self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"):
-                        lifecycle.prepare(self.args)
+                with (
+                    patch.object(lifecycle.client, "next_tag_version", return_value="1.2.3") as resolve,
+                    self.assertRaisesRegex(rc.ReleaseError, "Upgrade guidance"),
+                ):
+                    lifecycle.prepare(self.args)
                 self.assertEqual(resolve.call_count, int(tag_derived))
                 self.assertFalse(self.gh.branch)
                 self.assertEqual(self.gh.ledger_writes, [])
@@ -1979,17 +1988,17 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ledger = copy.deepcopy(self.gh.ledger)
         writes = copy.deepcopy(self.gh.ledger_writes)
         notes, api = rc.release_notes, self.gh.api
+        captured = [False]
         for response in (None, [], {}, {"object": None}, {"object": []}, {"object": "invalid"}):
-            captured = False
+            captured[0] = False
 
             def finish_notes(*args, **kwargs):
-                nonlocal captured
                 result = notes(*args, **kwargs)
-                captured = True
+                captured[0] = True
                 return result
 
-            def malformed_capture(path, *args, **kwargs):
-                if captured and path == "git/ref/heads/main":
+            def malformed_capture(path, *args, response=response, **kwargs):
+                if captured[0] and path == "git/ref/heads/main":
                     return response
                 return api(path, *args, **kwargs)
 
@@ -2128,9 +2137,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                 raise rc.GitHubError("POST git/refs: HTTP 403")
             return original(path, method, body)
 
-        with patch.object(self.gh, "api", side_effect=denied_tag):
-            with self.assertRaisesRegex(rc.GitHubError, "403"):
-                lifecycle.publish_versioned(self.args)
+        with (
+            patch.object(self.gh, "api", side_effect=denied_tag),
+            self.assertRaisesRegex(rc.GitHubError, "403"),
+        ):
+            lifecycle.publish_versioned(self.args)
         self.assertEqual(len(attempts), 1)
         self.assertEqual(self.gh.ledger["publication_floor"], plan["build_number"])
         self.assertEqual(len(self.gh.ledger_writes), 2)
@@ -2148,9 +2159,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
                 self.gh.runs[99].update(status="completed", conclusion="cancelled")
             return result
 
-        with patch.object(rc, "verify_uploaded_asset", side_effect=terminate_during_readback):
-            with self.assertRaisesRegex(rc.ReleaseError, "not active"):
-                lifecycle.publish_versioned(self.args)
+        with (
+            patch.object(rc, "verify_uploaded_asset", side_effect=terminate_during_readback),
+            self.assertRaisesRegex(rc.ReleaseError, "not active"),
+        ):
+            lifecycle.publish_versioned(self.args)
         draft = next(release for release in self.gh.releases.values()
                      if release["tag_name"] == plan["tag"])
         self.assertTrue(draft["draft"])
@@ -2160,56 +2173,19 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
     def test_publisher_termination_during_final_tag_read_stops_before_public_release(self):
         """The exact-attempt callback catches termination after the final tag read."""
         plan = self.automatic_build()
-        api = self.gh.api
-        final_tag_reads = 0
-        final_boundary_events = []
-        tag_path = f"git/ref/tags/{plan['tag']}"
-
-        def terminate_during_final_tag_read(path, method="GET", body=None):
-            nonlocal final_tag_reads
-            draft = next((release for release in self.gh.releases.values()
-                          if release["tag_name"] == plan["tag"]), None)
-            if path == "actions/runs/99/jobs" and draft and self.gh.assets[draft["id"]]:
-                final_boundary_events.append("full-publisher-validation")
-            if "tag" in final_boundary_events and path in {
-                "actions/runs/99", "actions/runs/99/jobs",
-            }:
-                final_boundary_events.append("aggregate")
-            result = api(path, method, body)
-            if path == tag_path and draft and self.gh.assets[draft["id"]]:
-                final_tag_reads += 1
-                if final_tag_reads == 1:
-                    final_boundary_events.append("tag")
-                    # The tag GET succeeds, but the publisher ends before the
-                    # exact-attempt GET which immediately precedes the PATCH.
-                    self.gh.runs[99].update(status="completed", conclusion="cancelled")
-            elif path == "actions/runs/99/attempts/1" and final_boundary_events:
-                final_boundary_events.append("attempt")
-            return result
-
-        pages = self.gh.pages
-
-        def record_full_publisher_validation(path, field=None):
-            draft = next((release for release in self.gh.releases.values()
-                          if release["tag_name"] == plan["tag"]), None)
-            if (path == "actions/runs/99/attempts/1/jobs" and draft
-                    and self.gh.assets[draft["id"]]):
-                final_boundary_events.append("full-publisher-validation")
-            return pages(path, field)
-
+        state = {"reads": 0, "events": [], "plan": plan, "tag_path": f"git/ref/tags/{plan['tag']}"}
         with (
-            patch.object(self.gh, "api", side_effect=terminate_during_final_tag_read),
-            patch.object(self.gh, "pages", side_effect=record_full_publisher_validation),
+            patch.object(self.gh, "api",
+                         side_effect=terminate_after_final_tag_read(self.gh, state, self.gh.api)),
+            patch.object(self.gh, "pages",
+                         side_effect=record_full_publisher_validation(self.gh, state, self.gh.pages)),
+            self.assertRaisesRegex(rc.ReleaseError, "not active"),
         ):
-            with self.assertRaisesRegex(rc.ReleaseError, "not active"):
-                lifecycle.publish_versioned(self.args)
+            lifecycle.publish_versioned(self.args)
 
-        self.assertEqual(final_tag_reads, 1)
-        self.assertEqual(
-            final_boundary_events,
-            ["full-publisher-validation", "tag", "attempt"],
-        )
-        self.assertNotIn("aggregate", final_boundary_events,
+        self.assertEqual(state["reads"], 1)
+        self.assertEqual(state["events"], ["full-publisher-validation", "tag", "attempt"])
+        self.assertNotIn("aggregate", state["events"],
                          "the post-tag publisher check must remain a single exact-attempt read")
         draft = next(release for release in self.gh.releases.values()
                      if release["tag_name"] == plan["tag"])
@@ -2272,11 +2248,13 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ledger_writes = copy.deepcopy(self.gh.ledger_writes)
         writes = copy.deepcopy(self.gh.writes)
         evidence = rc.EVIDENCE.read_bytes() if rc.EVIDENCE.exists() else None
-        with patch.object(
-            rc, "release_notes", side_effect=rc.ReleaseError("missing notes")
+        with (
+            patch.object(
+                rc, "release_notes", side_effect=rc.ReleaseError("missing notes")
+            ),
+            self.assertRaisesRegex(rc.ReleaseError, "missing notes"),
         ):
-            with self.assertRaisesRegex(rc.ReleaseError, "missing notes"):
-                operation()
+            operation()
         self.assertEqual(self.gh.ledger, ledger)
         self.assertEqual(self.gh.ledger_writes, ledger_writes)
         self.assertEqual(self.gh.writes, writes)
@@ -2322,11 +2300,13 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
             self.gh.default_head = "b" * 40
             self.gh.github_directories[self.gh.default_head][0]["sha"] = "d" * 40
 
-        with patch.object(
-            lifecycle, "begin_publication", side_effect=advance_after_floor
+        with (
+            patch.object(
+                lifecycle, "begin_publication", side_effect=advance_after_floor
+            ),
+            self.assertRaisesRegex(rc.ReleaseError, "workflows differ"),
         ):
-            with self.assertRaisesRegex(rc.ReleaseError, "workflows differ"):
-                lifecycle.publish_versioned(self.args)
+            lifecycle.publish_versioned(self.args)
         self.assertEqual(self.gh.ledger["publication_floor"], plan["build_number"])
         self.assertEqual(self.gh.writes, [])
         self.assertNotIn(plan["tag"], self.gh.refs)
@@ -2570,10 +2550,12 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ):
             body = json.loads(raw)
             body[field] = value
+            # NOSONAR(S2083) tampers the staged receipt this fixture created, at its own path.
             receipt_path.write_bytes(rc.json_bytes(body))
             with self.subTest(field=field), self.assertRaises(ValueError):
                 lifecycle.publish_versioned(self.args)
             self.assertEqual(self.gh.writes, [])
+        # NOSONAR(S2083) restores the same staged receipt this fixture created.
         receipt_path.write_bytes(raw)
 
     def test_old_allocator_cannot_publish_a_versioned_policy(self):
@@ -2889,16 +2871,57 @@ class PlanBaseTests(unittest.TestCase):
                          "0.0.0-state")
 
     def test_an_authored_base_that_disagrees_with_the_plan_is_refused(self):
+        policy = self.policy()
         with self.assertRaisesRegex(rc.ReleaseError,
                                     "authored version and the plan base disagree"):
-            lifecycle.check_plan_base(self.root, self.policy(), "1.2.4")
+            lifecycle.check_plan_base(self.root, policy, "1.2.4")
 
     def test_a_tree_without_version_state_still_compares_every_committed_input(self):
+        policy = self.policy(state_file=False)
         with self.assertRaisesRegex(versions.VersionError,
                                     r"Version inputs do not match release plan:.*package\.json"):
-            lifecycle.check_plan_base(self.root, self.policy(state_file=False), "1.2.3")
+            lifecycle.check_plan_base(self.root, policy, "1.2.3")
         self.manifests("1.2.3")
         self.assertIsNone(lifecycle.check_plan_base(self.root, self.policy(state_file=False), "1.2.3"))
+
+
+def terminate_after_final_tag_read(gh, state, api):
+    """Model a publisher that ends right after its first successful final tag read."""
+    plan = state["plan"]
+
+    def callback(path, method="GET", body=None):
+        draft = next((release for release in gh.releases.values()
+                      if release["tag_name"] == plan["tag"]), None)
+        if path == "actions/runs/99/jobs" and draft and gh.assets[draft["id"]]:
+            state["events"].append("full-publisher-validation")
+        if "tag" in state["events"] and path in {"actions/runs/99", "actions/runs/99/jobs"}:
+            state["events"].append("aggregate")
+        result = api(path, method, body)
+        if path == state["tag_path"] and draft and gh.assets[draft["id"]]:
+            state["reads"] += 1
+            if state["reads"] == 1:
+                state["events"].append("tag")
+                # The tag GET succeeds, but the publisher ends before the
+                # exact-attempt GET which immediately precedes the PATCH.
+                gh.runs[99].update(status="completed", conclusion="cancelled")
+        elif path == "actions/runs/99/attempts/1" and state["events"]:
+            state["events"].append("attempt")
+        return result
+
+    return callback
+
+
+def record_full_publisher_validation(gh, state, pages):
+    """Record the full-publisher-validation read, then delegate to the modelled pages."""
+
+    def callback(path, field=None):
+        draft = next((release for release in gh.releases.values()
+                      if release["tag_name"] == state["plan"]["tag"]), None)
+        if path == "actions/runs/99/attempts/1/jobs" and draft and gh.assets[draft["id"]]:
+            state["events"].append("full-publisher-validation")
+        return pages(path, field)
+
+    return callback
 
 
 def rewrite_retained_receipt(fixture, manifest, mutate):
@@ -3317,13 +3340,14 @@ class CompactConsumerTests(unittest.TestCase):
             self.gh = copy.deepcopy(original)
             transfer = self.gh.download_asset
             stable_ids = {str(item["id"]) for item in self.gh.assets[self.stable_id]}
-            def changed(path, stream):
+            def changed(path, stream, transfer=transfer, stable_ids=stable_ids, mutation=mutation):
                 transfer(path, stream)
-                if path.rsplit("/", 1)[-1] in stable_ids:
-                    if mutation == "rc":
-                        self.gh.runs[100]["run_attempt"] = 2
-                    else:
-                        self.gh.releases[self.stable_id]["updated_at"] = "changed"
+                if path.rsplit("/", 1)[-1] not in stable_ids:
+                    return
+                if mutation == "rc":
+                    self.gh.runs[100]["run_attempt"] = 2
+                else:
+                    self.gh.releases[self.stable_id]["updated_at"] = "changed"
             with self.subTest(mutation=mutation), patch.object(self.gh, "download_asset", side_effect=changed), \
                     self.assertRaises((ValueError, rc.ReleaseError)):
                 self.verify()

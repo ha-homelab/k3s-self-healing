@@ -146,9 +146,11 @@ class AssetStreamingTests(unittest.TestCase):
             github = rc.GitHub(REPO)
             expected = {"size": 4, "sha256": rc.digest(b"data")}
             budget = rc.DownloadBudget(4)
-            with patch.object(rc, "resolve_executable", return_value=str(gh_path)):
-                with self.assertRaises(rc.GitHubError):
-                    rc.download_asset(github, 21, destination, expected=expected, budget=budget)
+            with (
+                patch.object(rc, "resolve_executable", return_value=str(gh_path)),
+                self.assertRaises(rc.GitHubError),
+            ):
+                rc.download_asset(github, 21, destination, expected=expected, budget=budget)
             self.assertEqual(calls.read_text(), "1")
             self.assertFalse(destination.exists())
 
@@ -189,9 +191,11 @@ class AssetStreamingTests(unittest.TestCase):
                 github = rc.GitHub(REPO)
                 expected = {"size": 7, "sha256": rc.digest(b"payload")}
                 budget = rc.DownloadBudget(7)
-                with patch.object(rc, "resolve_executable", return_value=str(gh_path)):
-                    with self.assertRaises(rc.GitHubError):
-                        rc.download_asset(github, 21, destination, expected=expected, budget=budget)
+                with (
+                    patch.object(rc, "resolve_executable", return_value=str(gh_path)),
+                    self.assertRaises(rc.GitHubError),
+                ):
+                    rc.download_asset(github, 21, destination, expected=expected, budget=budget)
                 self.assertEqual(calls.read_text(), "1")
                 self.assertFalse(destination.exists())
 
@@ -269,9 +273,11 @@ class AssetStreamingTests(unittest.TestCase):
             def truncate(path, output):
                 output.write(gh.binary(path)[:-1])
 
-            with patch.object(gh, "download_asset", side_effect=truncate):
-                with self.assertRaisesRegex(rc.ReleaseError, "Release asset size or checksum mismatch"):
-                    rc.publish(gh, "v9.9.9", SHA, stage, False, "")
+            with (
+                patch.object(gh, "download_asset", side_effect=truncate),
+                self.assertRaisesRegex(rc.ReleaseError, "Release asset size or checksum mismatch"),
+            ):
+                rc.publish(gh, "v9.9.9", SHA, stage, False, "")
         self.assertFalse(any(write[1] == "PATCH" for write in gh.writes))
         release = next(
             item for item in gh.releases.values() if item["tag_name"] == "v9.9.9"

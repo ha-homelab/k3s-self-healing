@@ -107,24 +107,30 @@ class ReadbackTests(unittest.TestCase):
 
     def test_zero_budget_rejects_before_launch_and_output_limit_maps_to_release_error(self):
         self.reader.remaining = 0
-        with patch.object(rc, "run_process") as run:
-            with self.assertRaisesRegex(rc.ReleaseError, "response limit"):
-                self.reader.json("releases/42")
+        with (
+            patch.object(rc, "run_process") as run,
+            self.assertRaisesRegex(rc.ReleaseError, "response limit"),
+        ):
+            self.reader.json("releases/42")
         run.assert_not_called()
 
         self.reader.remaining = 100
-        with patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("too large")) as run:
-            with self.assertRaisesRegex(rc.GitHubError, "response limit"):
-                self.reader.json("releases/42")
+        with (
+            patch.object(rc, "run_process", side_effect=rc.ProcessOutputLimit("too large")) as run,
+            self.assertRaisesRegex(rc.GitHubError, "response limit"),
+        ):
+            self.reader.json("releases/42")
         run.assert_called_once()
 
     def test_explicit_pagination_and_duplicate_refusal(self):
         header = f'Link: <https://api.github.com/repos/{REPO}/releases?per_page=100&page=2>; rel="next"\r\n'.encode()
         with patch.object(self.reader, 'get', side_effect=[([{'id': 1}], header), ([{'id': 2}], b'')]):
             self.assertEqual(len(self.reader.pages('releases')), 2)
-        with patch.object(self.reader, 'get', side_effect=[([{'id': 1}], header), ([{'id': 1}], b'')]):
-            with self.assertRaisesRegex(rc.ReleaseError, 'Duplicate'):
-                self.reader.pages('releases')
+        with (
+            patch.object(self.reader, 'get', side_effect=[([{'id': 1}], header), ([{'id': 1}], b'')]),
+            self.assertRaisesRegex(rc.ReleaseError, 'Duplicate'),
+        ):
+            self.reader.pages('releases')
 
     def test_named_pagination_accepts_canonical_case_and_reconstructs_routes(self):
         repo = 'Example/Project'
@@ -150,9 +156,11 @@ class ReadbackTests(unittest.TestCase):
                 header = (f'Link: <https://api.github.com{path}'
                           '?per_page=100&page=2>; rel="next"\r\n').encode()
                 reader = rc.CreateReadback('Example/Project')
-                with patch.object(reader, 'get', return_value=([{'id': 1}], header)) as get:
-                    with self.assertRaisesRegex(rc.ReleaseError, 'Unexpected create pagination path'):
-                        reader.pages('releases')
+                with (
+                    patch.object(reader, 'get', return_value=([{'id': 1}], header)) as get,
+                    self.assertRaisesRegex(rc.ReleaseError, 'Unexpected create pagination path'),
+                ):
+                    reader.pages('releases')
                 get.assert_called_once()
 
     def test_foreign_skipped_and_duplicate_next_links_fail(self):
@@ -160,10 +168,13 @@ class ReadbackTests(unittest.TestCase):
                 f'https://api.github.com/repos/{REPO}/releases?per_page=100&page=3',
                 f'https://api.github.com/repos/{REPO}/releases?per_page=100&page=2&page=2']
         for url in urls:
-            with self.subTest(url=url), patch.object(self.reader, 'get', return_value=(
-                    [{'id': 1}], f'Link: <{url}>; rel="next"\r\n'.encode())):
-                with self.assertRaises(rc.ReleaseError):
-                    self.reader.pages('releases')
+            with (
+                self.subTest(url=url),
+                patch.object(self.reader, 'get', return_value=(
+                    [{'id': 1}], f'Link: <{url}>; rel="next"\r\n'.encode())),
+                self.assertRaises(rc.ReleaseError),
+            ):
+                self.reader.pages('releases')
 
     def test_full_page_without_link_requires_an_extra_page(self):
         full = [{'id': n} for n in range(1, 101)]
@@ -171,9 +182,11 @@ class ReadbackTests(unittest.TestCase):
             self.assertEqual(len(self.reader.pages('releases')), 100)
             self.assertEqual(get.call_count, 2)
             self.assertEqual(get.call_args.args, ('releases?per_page=100&page=2',))
-        with patch.object(self.reader, 'get', side_effect=[(full, b''), rc.ReleaseError('missing page')]):
-            with self.assertRaises(rc.ReleaseError):
-                self.reader.pages('releases')
+        with (
+            patch.object(self.reader, 'get', side_effect=[(full, b''), rc.ReleaseError('missing page')]),
+            self.assertRaises(rc.ReleaseError),
+        ):
+            self.reader.pages('releases')
 
     def test_one_clock_request_and_byte_bounds(self):
         with patch.object(rc.time, 'monotonic', return_value=self.reader.deadline):
@@ -186,9 +199,11 @@ class ReadbackTests(unittest.TestCase):
         call.assert_not_called()
         self.reader.calls = 0
         self.reader.remaining = 1
-        with patch.object(rc, 'run_process', return_value=subprocess.CompletedProcess([], 0, wire(200, b'[]'), b'')):
-            with self.assertRaisesRegex(rc.ReleaseError, 'response limit'):
-                self.reader.json('releases')
+        with (
+            patch.object(rc, 'run_process', return_value=subprocess.CompletedProcess([], 0, wire(200, b'[]'), b'')),
+            self.assertRaisesRegex(rc.ReleaseError, 'response limit'),
+        ):
+            self.reader.json('releases')
 
     def test_read_error_never_returns_partial_data_or_retries(self):
         for raw in (b'HTTP/2.0 200 OK\r\n', wire(503, b'[]'), wire(200, b'[{"id":')):
@@ -219,9 +234,11 @@ class ReadbackTests(unittest.TestCase):
         for info in cases:
             with self.subTest(info=info):
                 reader = rc.CreateReadback(REPO)
-                with patch.object(reader, 'get', side_effect=[([{'id': 1}], header), (info, b'')]) as get:
-                    with self.assertRaises(rc.ReleaseError):
-                        reader.pages('releases')
+                with (
+                    patch.object(reader, 'get', side_effect=[([{'id': 1}], header), (info, b'')]) as get,
+                    self.assertRaises(rc.ReleaseError),
+                ):
+                    reader.pages('releases')
                 self.assertEqual(get.call_count, 2)
 
     def test_numeric_pagination_keeps_host_path_and_query_strict(self):
@@ -235,10 +252,12 @@ class ReadbackTests(unittest.TestCase):
         for url in urls:
             with self.subTest(url=url):
                 reader = rc.CreateReadback(REPO)
-                with patch.object(reader, 'get', return_value=(
-                        [{'id': 1}], f'Link: <{url}>; rel="next"\r\n'.encode())) as get:
-                    with self.assertRaises(rc.ReleaseError):
-                        reader.pages('releases')
+                with (
+                    patch.object(reader, 'get', return_value=(
+                        [{'id': 1}], f'Link: <{url}>; rel="next"\r\n'.encode())) as get,
+                    self.assertRaises(rc.ReleaseError),
+                ):
+                    reader.pages('releases')
                 get.assert_called_once()
 
     def test_numeric_identity_lookup_shares_deadline_and_call_limit(self):
@@ -246,27 +265,33 @@ class ReadbackTests(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, raw, b'')
         reader = rc.CreateReadback(REPO)
         reader.deadline = 10
-        with (patch.object(rc.time, 'monotonic', side_effect=[1, 2, 10]),
-              patch.object(rc, 'run_process', return_value=result) as run):
-            with self.assertRaisesRegex(rc.ReleaseError, 'deadline'):
-                reader.pages('releases')
+        with (
+            patch.object(rc.time, 'monotonic', side_effect=[1, 2, 10]),
+            patch.object(rc, 'run_process', return_value=result) as run,
+            self.assertRaisesRegex(rc.ReleaseError, 'deadline'),
+        ):
+            reader.pages('releases')
         run.assert_called_once()
         reader = rc.CreateReadback(REPO)
         reader.calls = 99
-        with patch.object(rc, 'run_process', return_value=result) as run:
-            with self.assertRaisesRegex(rc.ReleaseError, 'request limit'):
-                reader.pages('releases')
+        with (
+            patch.object(rc, 'run_process', return_value=result) as run,
+            self.assertRaisesRegex(rc.ReleaseError, 'request limit'),
+        ):
+            reader.pages('releases')
         run.assert_called_once()
 
     def test_numeric_metadata_consumes_the_shared_byte_budget(self):
         page = b'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/repositories/17/releases?per_page=100&page=2>; rel="next"\r\n\r\n[{"id":1}]'
         metadata = wire(200, b'{"id":17,"full_name":"example/project"}')
         self.reader.remaining = len(page) + len(metadata) - 1
-        with patch.object(rc, 'run_process', side_effect=[
+        with (
+            patch.object(rc, 'run_process', side_effect=[
                 subprocess.CompletedProcess([], 0, page, b''),
-                rc.ProcessOutputLimit("too large")]) as run:
-            with self.assertRaisesRegex(rc.ReleaseError, 'response limit'):
-                self.reader.pages('releases')
+                rc.ProcessOutputLimit("too large")]) as run,
+            self.assertRaisesRegex(rc.ReleaseError, 'response limit'),
+        ):
+            self.reader.pages('releases')
         self.assertEqual(run.call_count, 2)
         self.assertEqual(run.call_args_list[1].kwargs["max_output_bytes"], len(metadata) - 1)
         self.assertIsNone(self.reader.repository_id)
@@ -274,9 +299,11 @@ class ReadbackTests(unittest.TestCase):
     def test_cached_numeric_identity_rejects_a_later_different_id(self):
         self.reader.repository_id = 17
         header = b'Link: <https://api.github.com/repositories/18/releases?per_page=100&page=2>; rel="next"\r\n'
-        with patch.object(self.reader, 'get', return_value=([{'id': 1}], header)) as get:
-            with self.assertRaisesRegex(rc.ReleaseError, 'repository ID changed'):
-                self.reader.pages('releases')
+        with (
+            patch.object(self.reader, 'get', return_value=([{'id': 1}], header)) as get,
+            self.assertRaisesRegex(rc.ReleaseError, 'repository ID changed'),
+        ):
+            self.reader.pages('releases')
         get.assert_called_once()
 
     def test_numeric_identity_is_cached_without_following_response_urls(self):
@@ -416,7 +443,17 @@ class ConfirmationTests(unittest.TestCase):
         current = {**run, 'status': 'in_progress', 'conclusion': None}
         ledger = {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(consumed).decode()}
         reader = Mock()
-        reader.json.side_effect = lambda path: ({'default_branch': 'main'} if path == '' else current if path.startswith('actions/') else source if path.startswith('git/') else ledger)
+
+        def api_route(path):
+            if path == '':
+                return {'default_branch': 'main'}
+            if path.startswith('actions/'):
+                return current
+            if path.startswith('git/'):
+                return source
+            return ledger
+
+        reader.json.side_effect = api_route
         confirm(reader)
         for key, value in [('run_attempt', 2), ('status', 'completed'), ('head_sha', 'b' * 40)]:
             before = copy.deepcopy(current)
