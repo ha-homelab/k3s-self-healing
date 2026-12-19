@@ -29,9 +29,23 @@ REVISION = re.compile(r'[0-9a-f]{40}\Z')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
 
 
+def inside(root, name):
+    """Resolve `name` to a regular path inside `root`, refusing anything that escapes.
+
+    Both lists name paths this module then reads, and a path is only worth reading
+    in the tree it was written for: an absolute path, a traversal or a symlink out
+    of the checkout is a refusal rather than a read somewhere else.
+    """
+    root = Path(root).resolve()
+    path = (root / name).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise ValueError(name + ' is outside the tree it names')
+    return path
+
+
 def inventory(root):
     """The reviewed path list, in the order the file states it."""
-    data = json.loads((Path(root) / INVENTORY).read_text())
+    data = json.loads(inside(root, INVENTORY).read_text())
     files = data.get('files') if isinstance(data, dict) else None
     if not isinstance(files, list) or not all(isinstance(name, str) and name for name in files):
         raise ValueError(INVENTORY + ' does not list source paths')
@@ -49,7 +63,7 @@ def record(root):
     and reporting every delivered file as unreviewed would name the symptom while
     hiding the cause. A tree that never rendered anything simply has no record.
     """
-    path = Path(root) / RECORD
+    path = inside(root, RECORD)
     if not path.is_file():
         return None, {}
     data = json.loads(path.read_text())
@@ -65,6 +79,7 @@ def record(root):
         if (not isinstance(name, str) or not name or name.startswith('/')
                 or '..' in Path(name).parts or '\\' in name):
             raise ValueError(RECORD + ' names an unusable path: ' + repr(name))
+        inside(root, name)
         if not isinstance(digest, str) or not DIGEST.match(digest):
             raise ValueError(RECORD + ' states no sha256 for ' + name)
     return revision, files
@@ -76,7 +91,7 @@ def delivered(root):
     revision, files = record(root)
     carried, drifted, missing = [], [], []
     for name, digest in sorted(files.items()):
-        path = root / name
+        path = inside(root, name)
         if not path.is_file():
             missing.append(name)
         elif hashlib.sha256(path.read_bytes()).hexdigest() == digest:

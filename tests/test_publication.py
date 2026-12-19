@@ -100,6 +100,22 @@ class PublicationTests(unittest.TestCase):
         self.assertIn('scripts/release.py', problems[0])
         self.assertIn('does not carry', problems[0])
 
+    def test_a_record_path_that_leaves_the_tree_is_refused(self):
+        self.tree(REVIEWED + ['scripts/linked.py'])
+        outside = Path(self.root.parent) / 'outside-published.py'
+        outside.write_text('elsewhere')
+        self.addCleanup(outside.unlink)
+        (self.root / 'scripts').mkdir(exist_ok=True)
+        (self.root / 'scripts/linked.py').symlink_to(outside)
+        self.render({'scripts/release.py': 'as rendered'})
+        record = json.loads((self.root / RECORD).read_text())
+        record['files']['scripts/linked.py'] = hashlib.sha256(b'elsewhere').hexdigest()
+        (self.root / RECORD).write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'outside the tree'):
+            publication.record(self.root)
+        with self.assertRaisesRegex(ValueError, 'outside the tree'):
+            publication.published(self.root)
+
     def test_a_broken_record_is_refused_instead_of_read_as_no_record(self):
         self.tree()
         self.render({'scripts/release.py': 'as rendered'})
