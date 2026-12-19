@@ -2,9 +2,11 @@
 
 The release remains the original deterministic public-source archive:
 `k3s-self-healing-v<package-version>.tar.gz` and its companion `.sha256` file.
-It contains exactly the paths in `publication.json`, under the existing
-`k3s-self-healing/` directory. The inventory, privacy scan and source syntax
-checks run before packaging. No Docker image, cluster
+It contains exactly the paths this tree publishes - the reviewed inventory in
+`publication.json` plus the files the render recorded in
+`.github/toolkit-render.json` - under the existing `k3s-self-healing/`
+directory. Both lists, the privacy scan and the source syntax checks run before
+packaging. No Docker image, cluster
 installation, operator backup, private profile or restored system is published.
 
 ## Version ownership and frozen inputs
@@ -92,8 +94,8 @@ and [the release runbook](release-workflow.md) for the shared lifecycle contract
 
 This checkout belongs to the independently initialized public repository. It
 must never merge private predecessor history or copy operator state. All shared
-tooling and generated contract tests are explicitly listed in `publication.json`
-and receive the same privacy scan. The only added scanner allowance is the
+tooling and generated contract tests are listed in `publication.json` or in the
+render record, and every one of them receives the same privacy scan. The only added scanner allowance is the
 reserved synthetic `example.test` email domain used by a version-parser test;
 real email domains and nonregular/binary source inputs remain rejected.
 

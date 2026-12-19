@@ -14,6 +14,14 @@
 
 ### Changed
 
+- Approve rendered files by the render's own record instead of by
+  `publication.json`. The inventory now lists hand-authored files only, and
+  `.github/toolkit-render.json` approves a file only while this tree carries the
+  bytes and revision it states, so a render that adds, renames or removes a file
+  no longer needs a hand edit while an edited rendered file and a hand-added
+  unrecorded file are both refused by name. `publication.json` remains the review
+  for everything else, and the source archive and privacy scan still cover the
+  whole published tree.
 - Refresh pinned dependencies and reusable workflows since 0.2.4; no functional change is recorded for this base.
 - Generate the reviewed backup profile in Core update proposals from the exact
   upstream tag, and accept `native_backup/contract.py` in a proposal only when it
