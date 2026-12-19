@@ -123,9 +123,11 @@ class CurrentBuildInputsTests(unittest.TestCase):
 
     def test_invalid_package_name_fails_before_toolchain_or_receipt_write(self):
         (self.assets / "unsafe package.bin").write_bytes(b"not a safe asset name")
-        with patch.object(version_receipt, "capture_toolchain") as toolchain:
-            with self.assertRaisesRegex(ValueError, "Unsafe or duplicate package name"):
-                self.create()
+        with (
+            patch.object(version_receipt, "capture_toolchain") as toolchain,
+            self.assertRaisesRegex(ValueError, "Unsafe or duplicate package name"),
+        ):
+            self.create()
         toolchain.assert_not_called()
         self.assertFalse(self.output.exists())
 
@@ -164,9 +166,11 @@ class CurrentBuildInputsTests(unittest.TestCase):
                         {"GITHUB_RUN_ATTEMPT": "01"}, {"GITHUB_REPOSITORY": ""}):
             env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "example/project",
                    "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", **changed}
-            with self.subTest(changed=changed), patch.dict(os.environ, env):
-                with self.assertRaisesRegex(ValueError, "producer identity"):
-                    self.create()
+            with (
+                self.subTest(changed=changed), patch.dict(os.environ, env),
+                self.assertRaisesRegex(ValueError, "producer identity"),
+            ):
+                self.create()
             self.assertFalse(self.output.exists())
 
 
