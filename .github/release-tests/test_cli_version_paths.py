@@ -149,15 +149,36 @@ class CliPathsTests(unittest.TestCase):
             binary_metadata.hashlib.sha256(b"compiled application").hexdigest(),
         )
 
-    def test_binary_records_the_frozen_plan_rather_than_the_authored_base(self):
-        # A single-source tree keeps the base in VERSION and the identity in the
-        # plan; the artifact must report what the build was told to produce.
+    def write_plan(self, **fields):
+        plan = {
+            "version": "1.2.3-rc.4",
+            "base_version": "1.2.3",
+            "channel": "rc",
+            "sequence": 4,
+            "promotion": "promote-bytes",
+            "build_number": 1,
+        }
+        plan.update(fields)
         (self.root / ".release-plan.json").write_text(
-            json.dumps({"version": "1.2.3-rc.1"}), encoding="utf-8"
+            json.dumps(plan), encoding="utf-8"
+        )
+
+    def test_binary_records_the_projected_package_version_of_a_promote_bytes_rc(self):
+        # The candidate must embed the base version so the stable release can
+        # promote its exact bytes; the rc sequence lives in the tag alone, and
+        # the staged-asset check compares against that same projection.
+        self.write_plan()
+        self.run_binary()
+        info = json.loads((self.assets / "build-info.json").read_bytes())
+        self.assertEqual(info["version"], "1.2.3")
+
+    def test_binary_records_the_full_identity_for_channels_without_promotion(self):
+        self.write_plan(
+            version="1.2.3-beta.7", channel="beta", sequence=7, promotion="promote-bytes"
         )
         self.run_binary()
         info = json.loads((self.assets / "build-info.json").read_bytes())
-        self.assertEqual(info["version"], "1.2.3-rc.1")
+        self.assertEqual(info["version"], "1.2.3-beta.7")
 
     def test_binary_falls_back_to_the_authored_file_without_a_plan(self):
         (self.root / ".release-plan.json").write_text("{}", encoding="utf-8")
