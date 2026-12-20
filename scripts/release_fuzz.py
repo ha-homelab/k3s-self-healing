@@ -25,6 +25,7 @@ import stat
 # Reviewed build and fuzz commands use argv arrays, never shell interpolation.
 import subprocess  # nosec B404
 import time
+from urllib.parse import urlsplit
 
 MANIFEST = ".github/fuzz.json"
 JOB = "fuzz / RC fuzzing"
@@ -133,6 +134,60 @@ def validate_target(root: Path, target: object, names: set[str]) -> None:
         raise ValueError("Fuzz target cannot override runner limits")
 
 
+PUBLIC_REGISTRY_HOSTS = ("registry.npmjs.org", "registry.yarnpkg.com")
+LOCKFILE = "package-lock.json"
+
+
+def lockfiles(root: Path) -> list[Path]:
+    """The committed npm lockfiles a JavaScript setup installs from."""
+    found = [root / LOCKFILE] if (root / LOCKFILE).is_file() else []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name in {"node_modules", ".git", ".fuzz-toolkit"}:
+            continue
+        candidate = child / LOCKFILE
+        if candidate.is_file():
+            found.append(candidate)
+    return found
+
+
+def require_public_registry(root: Path) -> None:
+    """Refuse a lockfile whose tarballs come from a host a public runner cannot reach.
+
+    A lockfile generated behind a private mirror records that mirror in every
+    `resolved` URL, and `npm ci` then fetches from it: `open-ott-play/ottplay-swop`
+    resolved 27 of 133 packages from a LAN address and its rc campaign died in
+    setup 0 with `npm error network` twice, ten minutes into each run. The
+    integrity hashes are the registry's own, so the URLs can be rewritten; a
+    campaign that cannot install should say so in its first second, naming the
+    host, instead of reporting a network error from inside the sandbox it is not
+    in.
+    """
+    problems = []
+    for path in lockfiles(root):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        hosts: dict[str, int] = {}
+        for info in (data.get("packages") or {}).values():
+            resolved = info.get("resolved") if isinstance(info, dict) else None
+            if not isinstance(resolved, str) or "://" not in resolved:
+                continue
+            host = urlsplit(resolved).hostname or ""
+            if host:
+                hosts[host] = hosts.get(host, 0) + 1
+        foreign = {host: count for host, count in hosts.items() if host not in PUBLIC_REGISTRY_HOSTS}
+        if foreign:
+            problems.append(path.relative_to(root).as_posix() + " fetches " + ", ".join(
+                f"{count} from {host}" for host, count in sorted(foreign.items())))
+    if problems:
+        raise ValueError(
+            "Fuzz install cannot reach its registry from a public runner: " + "; ".join(problems)
+            + ". Rewrite each resolved URL to https://registry.npmjs.org and check its integrity hash, "
+            "so the campaign fetches the bytes the lockfile records instead of a mirror only the "
+            "authoring machine can reach")
+
+
 def manifest(root: Path) -> dict:
     raw = (root / MANIFEST).read_bytes()
     if len(raw) > 65536:
@@ -158,6 +213,8 @@ def manifest(root: Path) -> dict:
         validate_target(root, target, names)
     if sum(t["seconds"] for t in data["targets"]) > 600:
         raise ValueError("Fuzz campaign budget exceeds ten minutes")
+    if data["language"] == "javascript":
+        require_public_registry(root)
     return data
 
 

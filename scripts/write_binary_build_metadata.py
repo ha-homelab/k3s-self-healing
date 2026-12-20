@@ -13,23 +13,30 @@ from pathlib import Path
 
 import tomllib
 if __package__:
+    from . import version_plan
     from .version_receipt import confined_cli_path
 else:
+    import version_plan
     from version_receipt import confined_cli_path
 
 
 def _planned_version(root: Path) -> str | None:
-    """Return the frozen plan's version, the identity the build was told to produce.
+    """Return the package version the build was told to produce.
 
-    A single-source tree keeps the base in its authored file and the frozen plan
-    in `.release-plan.json`, so the authored number is not the built version.
+    The frozen plan in `.release-plan.json` holds the release identity, but the
+    version a build embeds is its projection, and the two differ for a
+    promote-bytes rc: that candidate must carry the base version so the stable
+    release can promote its exact bytes, leaving the rc sequence in the tag.
+    Reading the raw plan version here recorded an identity no binary carries,
+    and the staged-asset check then refused every candidate.
     """
-    plan = root / ".release-plan.json"
-    if not plan.is_file():
+    plan_path = root / ".release-plan.json"
+    if not plan_path.is_file():
         return None
     try:
-        planned = json.loads(plan.read_text(encoding="utf-8")).get("version")
-    except ValueError:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        planned = version_plan.projections(plan)["package"]
+    except (ValueError, KeyError, TypeError):
         return None
     return planned if isinstance(planned, str) and planned else None
 
