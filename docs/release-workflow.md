@@ -115,8 +115,10 @@ displays the request.
 If the base version already has a stable release, bump the committed version through
 a PR before beta/RC publication. Nightly builds may still use that existing base. After every fresh check and platform build passes, an automatic nightly skips duplicate GitHub publication if retained immutable evidence qualifies an existing beta/RC/stable at the same source, policy and base. It reports `reused` with that tag, retains its Actions build artifacts, and does not advance the publication floor or create new promotion evidence. Reserved counters may have gaps. Mutable build inputs and current security databases are still exercised. Manual nightly requests, new sources and missing/expired/unverifiable evidence retain full publication.
 Automatic push betas skip packaging/publication with `version-required` when their
-committed base already has a stable tag. Quality and security checks still run.
-Prepare the next version through a PR; manual beta/RC requests still fail strictly.
+committed base already has a stable release. A tag alone does not close the cycle:
+it holds no published bytes, so the base is still waiting to be finished. Quality
+and security checks still run. Prepare the next version through a PR; manual
+beta/RC requests still fail strictly on a released base.
 
 Candidate tags are unique and immutable: `vX.Y.Z-beta.N`, `vX.Y.Z-rc.N`, or
 `vX.Y.Z-nightly.<UTC timestamp>.<run>.<attempt>`. Candidates are prereleases and
@@ -139,9 +141,10 @@ must not fill missing current builds.
 
 Once the publication floor has consumed the build number, use a policy-authorized
 new workflow run and reservation. If publication started or its external result
-is partial or uncertain, inspect existing tags, releases and assets first; an
-immutable tag may also require a new base version. Never reset the ledger or
-overwrite published assets. See [publication-phase retry rules](VERSIONING.md#package-identity-across-reruns).
+is partial or uncertain, inspect existing tags, releases and assets first: a
+published release means the version is spent and needs a new base, while a tag or
+draft with no release is adopted by the attempt that publishes that same source
+commit. Never reset the ledger or overwrite published assets. See [publication-phase retry rules](VERSIONING.md#package-identity-across-reruns).
 Update shared fuzz workflow pins with the producer and collector rollout. Local
 offline receipts cannot qualify live publication.
 
@@ -187,6 +190,22 @@ Every omitted file is still verified before publication. Keep the referenced RC
 and its immutable Actions evidence available and unexpired. Old schema-1 stable
 and final-build paths remain supported. See [compact distribution](release-distribution.md)
 for the narrow scripts/tests/docs migration and its workflow-preservation limits.
+
+The version tag is written last. A publication creates its draft, uploads and
+re-verifies every payload, and only then writes `refs/tags/<tag>`, because a tag
+that stands with no release behind it is what makes one failed attempt spend a
+version number for ever. A failure before that write leaves no tag at all; a
+failure after it removes the tag this attempt wrote, unless the ref has moved to
+another commit, which is not this attempt's to delete. Nothing is removed once the
+publication request has been sent, because the release may be live by then.
+
+The next attempt therefore claims the same version instead of a new one. A tag
+with no release is adopted when it names that attempt's exact source commit, and an
+unpublished draft is finished by replacing its attachments with the newly verified
+set. Either leftover is refused with its own reason when it names another commit —
+release from that commit, or prepare the next version. A version is refused because
+it was *published*, never because an attempt failed: the tag alone proves nothing,
+the release is the publication.
 
 Assets are uploaded to the draft's known release ID. Publication does not
 repeat a tag lookup for each upload: a draft may not appear in the

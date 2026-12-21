@@ -1257,7 +1257,9 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ):
             lifecycle.publish_versioned(self.args)
 
-        self.assertEqual(events[-4:], ["tag", "attempt", "repository", "source"])
+        # The last read is the withdrawal proving the tag it removes still names
+        # this attempt's source; the boundary reads before it are unchanged.
+        self.assertEqual(events[-5:], ["tag", "attempt", "repository", "source", "tag"])
         self.assertEqual(self.gh.default_head, "b" * 40)
         draft = next(
             release for release in self.gh.releases.values()
@@ -1299,7 +1301,7 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ):
             lifecycle.publish_versioned(self.args)
 
-        self.assertEqual(events[-3:], ["tag", "attempt", "repository"])
+        self.assertEqual(events[-4:], ["tag", "attempt", "repository", "tag"])
         draft = next(
             release for release in self.gh.releases.values()
             if release["tag_name"] == plan["tag"]
@@ -1393,11 +1395,20 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.assertEqual(len(self.gh.ledger_writes), 1)
         self.assertEqual(self.gh.writes, [])
 
-    def test_closed_push_cycle_stops_before_plan_allocation(self):
-        self.gh.refs["v1.2.3"] = {
-            "ref": "refs/tags/v1.2.3",
+    def publish_stable(self, version="1.2.3"):
+        """Publish the base the way a previous release left it: tag and release."""
+        tag = f"v{version}"
+        self.gh.refs[tag] = {
+            "ref": f"refs/tags/{tag}",
             "object": {"type": "commit", "sha": SHA},
         }
+        self.gh.releases[500] = {
+            "id": 500, "tag_name": tag, "target_commitish": SHA,
+            "draft": False, "prerelease": False,
+        }
+
+    def test_closed_push_cycle_stops_before_plan_allocation(self):
+        self.publish_stable()
         self.gh.runs[99]["event"] = "push"
         os.environ["GITHUB_EVENT_NAME"] = "push"
         original = (self.root / "version").read_bytes()
@@ -1428,12 +1439,9 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
             lifecycle.prepare(self.args)
         self.assertEqual(self.gh.ledger_writes, [])
 
-    def test_explicit_beta_keeps_existing_stable_tag_error(self):
-        self.gh.refs["v1.2.3"] = {
-            "ref": "refs/tags/v1.2.3",
-            "object": {"type": "commit", "sha": SHA},
-        }
-        with self.assertRaisesRegex(rc.ReleaseError, "Tag already exists"):
+    def test_explicit_beta_keeps_existing_stable_release_error(self):
+        self.publish_stable()
+        with self.assertRaisesRegex(rc.ReleaseError, "Release already exists"):
             lifecycle.prepare(self.args)
         self.assertEqual(self.gh.ledger_writes, [])
 
@@ -1589,9 +1597,7 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
 
     def test_closed_push_still_skips_invalid_notes_without_a_new_build(self):
         self.configure_source_notes("## [1.2.3]\nNo new release is requested.\n")
-        self.gh.refs["v1.2.3"] = {
-            "ref": "refs/tags/v1.2.3", "object": {"type": "commit", "sha": SHA},
-        }
+        self.publish_stable()
         self.gh.runs[99]["event"] = "push"
         os.environ["GITHUB_EVENT_NAME"] = "push"
         result = lifecycle.prepare(self.args)
@@ -2183,7 +2189,8 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         ):
             lifecycle.publish_versioned(self.args)
 
-        self.assertEqual(state["reads"], 1)
+        # One exact-attempt window, then the withdrawal's read of the tag it removes.
+        self.assertEqual(state["reads"], 2)
         self.assertEqual(state["events"], ["full-publisher-validation", "tag", "attempt"])
         self.assertNotIn("aggregate", state["events"],
                          "the post-tag publisher check must remain a single exact-attempt read")
@@ -2531,8 +2538,11 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
         self.start_run("beta", 100)
         lifecycle.prepare(self.args)
         plan = self.build_current()
-        self.gh.refs[plan["tag"]] = {"object": {"type": "commit", "sha": SHA}}
-        with self.assertRaisesRegex(rc.ReleaseError, "already exists"):
+        self.gh.refs[plan["tag"]] = {
+            "ref": f"refs/tags/{plan['tag']}",
+            "object": {"type": "commit", "sha": "b" * 40},
+        }
+        with self.assertRaisesRegex(rc.ReleaseError, "carries no release"):
             lifecycle.publish_versioned(self.args)
         self.assertEqual(self.gh.writes, [])
         self.assertFalse(any(tag.endswith("beta.2") for tag in self.gh.refs))
@@ -2689,14 +2699,21 @@ class LifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-meth
 
         def move_tag(*args, **kwargs):
             result = upload(*args, **kwargs)
-            self.gh.refs[plan['tag']]['object']['sha'] = 'b' * 40
+            self.gh.refs[plan['tag']] = {
+                "ref": f"refs/tags/{plan['tag']}",
+                "object": {"type": "commit", "sha": "b" * 40},
+            }
             return result
 
         with (patch.object(self.gh, 'create_release_once', side_effect=create),
               patch.object(self.gh, 'upload', side_effect=move_tag),
               patch.object(rc, 'CreateReadback', return_value=reader),
-              self.assertRaisesRegex(rc.ReleaseError, 'Tag moved before publication')):
+              self.assertRaisesRegex(rc.ReleaseError, 'created at another commit')):
             lifecycle.publish_versioned(self.args)
+        self.assertEqual(
+            self.gh.refs[plan['tag']]['object']['sha'], 'b' * 40,
+            "a tag another writer owns was not overwritten or removed",
+        )
         draft = next(r for r in self.gh.releases.values() if r['tag_name'] == plan['tag'])
         self.assertTrue(draft['draft'])
         self.assertTrue(self.gh.assets[draft['id']])

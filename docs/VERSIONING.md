@@ -31,9 +31,20 @@ publication. Explicit beta/RC requests still reject an occupied stable base;
 scheduled nightlies keep their existing behavior.
 
 Only owned fields change: JSON/TOML fields, the named package's lock entries,
-text versions, declared Python constants, and native configuration fields.
-Unrelated dependencies and independently versioned components are preserved.
-Build-counter fields are excluded from a source-base PR.
+text versions, `key=value` entries, declared Python constants, and native
+configuration fields. Unrelated dependencies and independently versioned
+components are preserved. Build-counter fields are excluded from a source-base PR.
+
+`properties` owns exactly one `key=value` entry and preserves every other byte,
+because a platform toolchain reads those files itself: a Roku `app/manifest`
+(`major_version`, `minor_version`, `build_version`) and a Gradle
+`version.properties` (`versionName`, `versionCode`). A duplicate key, a missing
+key, trailing whitespace or an escape in the owned value is refused instead of
+rewritten, so the file a reader parses is the file the plan wrote.
+
+A format whose own field is numeric takes `build` for the allocated native
+counter and `major`/`minor`/`patch` for the released line, so a channel suffix
+never reaches an integer field and no consumer edits those numbers by hand.
 
 ## Before compilation
 

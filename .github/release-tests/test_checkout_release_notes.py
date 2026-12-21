@@ -63,7 +63,9 @@ class CheckoutReleaseNotesTests(unittest.TestCase):
                 "No committed version selection; prepare validates notes after "
                 "resolving the manual or tag-derived base"
             )
-        base = client.resolve_version(policy)
+        # A source archive states the released version in its stamped inputs, so
+        # the base it was cut from arrives from the plan that stamped it.
+        base = client.stated_base(policy) or client.resolve_version(policy)
         for suffix in ("-nightly.20261027000000.1.1", "-beta.1", "-rc.1", ""):
             with self.subTest(tag=f"v{base}{suffix}"):
                 github = CheckoutGitHub()
