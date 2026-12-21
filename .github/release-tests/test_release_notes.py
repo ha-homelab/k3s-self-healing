@@ -669,3 +669,40 @@ class ReleaseNotesTests(unittest.TestCase):
                     re.fullmatch(p, f"contents/CHANGELOG.md?ref={ref}") for p in allowed
                 )
             )
+
+
+class ReleaseOwnerMarkerTests(unittest.TestCase):
+    """A cycle opened by the bump pass carries a placeholder a stable release may not ship."""
+
+    def test_a_stable_release_refuses_the_placeholder_before_any_public_act(self):
+        with self.assertRaisesRegex(
+            release.ReleaseError, "may not publish the TODO\\(release-owner\\) placeholder"
+        ):
+            release.require_release_owner_notes(
+                False, "## Changes in 1.2.4\n\n### Upgrade\n\nTODO(release-owner)\n"
+            )
+
+    def test_a_prerelease_channel_may_publish_an_open_cycle(self):
+        release.require_release_owner_notes(
+            True, "## Changes in 1.2.4\n\n### Upgrade\n\nTODO(release-owner)\n"
+        )
+
+    def test_written_guidance_passes_a_stable_release(self):
+        release.require_release_owner_notes(
+            False, "## Changes in 1.2.4\n\n### Upgrade\n\nNo migration is required.\n"
+        )
+
+    def test_the_publisher_asks_before_it_touches_anything(self):
+        class Untouched:
+            repo = "owner/example"
+
+            def api(self, path, method="GET", body=None):
+                raise AssertionError(f"A refused release contacted the API: {method} {path}")
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "asset.tar.gz").write_bytes(b"payload")
+            with self.assertRaisesRegex(release.ReleaseError, "release owner"):
+                release._publish_prepared(  # pylint: disable=protected-access
+                    Untouched(), "v1.2.4", SOURCE, Path(directory), False,
+                    "## Changes in 1.2.4\n\nTODO(release-owner)\n",
+                )

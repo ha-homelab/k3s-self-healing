@@ -588,6 +588,132 @@ version = "2.5.42"
         with self.assertRaises(ValueError):
             self.sync(files)
 
+    def test_properties_edits_owned_lines_and_preserves_layout(self):
+        original = (
+            "# Platform identity; the release plan owns these two lines.\n"
+            "versionName=2.5.42\n"
+            "versionCode=13\n"
+            "android.compileSdk=37\n"
+        )
+        path = self.write("version.properties", original)
+        files = [
+            {
+                "path": "version.properties",
+                "format": "properties",
+                "field": "versionName",
+                "value": "package",
+            },
+            {
+                "path": "version.properties",
+                "format": "properties",
+                "field": "versionCode",
+                "value": "build",
+            },
+        ]
+        config, plan, evidence = self.sync(files)
+        expected = (
+            "# Platform identity; the release plan owns these two lines.\n"
+            "versionName=2.5.42-beta.2\n"
+            "versionCode=2005043\n"
+            "android.compileSdk=37\n"
+        )
+        self.assertEqual(path.read_text(), expected)
+        self.assertEqual(evidence[0]["changed"], True)
+        self.assertEqual(
+            [item["previous"][0] for item in evidence[0]["fields"]],
+            ["2.5.42", "13"],
+        )
+        # An unchanged tree is not drift, and the second sync is byte-identical.
+        version.sync_versions(self.root, config, plan, check=False)
+        self.assertEqual(path.read_text(), expected)
+        stable = version.create_plan("2.5.42", "stable", None, SHA, config, 2005043)
+        version.sync_versions(self.root, config, stable, check=False)
+        self.assertEqual(
+            path.read_text(),
+            expected.replace("versionName=2.5.42-beta.2", "versionName=2.5.42"),
+        )
+
+    def test_properties_refuses_ambiguous_or_escaped_entries(self):
+        files = [
+            {
+                "path": "version.properties",
+                "format": "properties",
+                "field": "versionName",
+                "value": "base",
+            }
+        ]
+        for content in (
+            "versionName=2.5.42\nversionName=2.5.42\n",
+            "versionCode=13\n",
+            "versionName=2.5.42 \n",
+            "versionName=2.5.42\\\n",
+            "versionName=\n",
+            "\ufeffversionName=2.5.42\n",
+        ):
+            self.write("version.properties", content)
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                self.sync(files)
+        self.write("version.properties", "versionName=2.5.42\n")
+        with self.assertRaises(ValueError):
+            self.sync(
+                [
+                    {
+                        "path": "version.properties",
+                        "format": "properties",
+                        "package": "product",
+                        "field": "versionName",
+                        "value": "base",
+                    }
+                ]
+            )
+
+    def test_properties_formats_listed_as_channel_identity(self):
+        # A Roku manifest carries the released line as two integers and the
+        # native build number as a third, with no channel suffix anywhere.
+        config = policy(
+            [
+                {
+                    "path": "app/manifest",
+                    "format": "properties",
+                    "field": "major_version",
+                    "value": "major",
+                },
+                {
+                    "path": "app/manifest",
+                    "format": "properties",
+                    "field": "minor_version",
+                    "value": "minor",
+                },
+                {
+                    "path": "app/manifest",
+                    "format": "properties",
+                    "field": "build_version",
+                    "value": "build",
+                },
+            ]
+        )
+        beta = version.create_plan("2.5.42", "beta", 4, SHA, config, 77)
+        self.assertEqual(
+            {
+                key: version.projections(beta)[key]
+                for key in ("major", "minor", "patch", "build")
+            },
+            {"major": 2, "minor": 5, "patch": 42, "build": 77},
+        )
+        manifest = (
+            "title=Product\n"
+            "major_version=2\n"
+            "minor_version=5\n"
+            "build_version=76\n"
+        )
+        self.write("app/manifest", manifest)
+        version.sync_versions(self.root, config, beta)
+        self.assertEqual(self.root.joinpath("app/manifest").read_text(),
+                         manifest.replace("build_version=76", "build_version=77"))
+        # A committed build counter is an allocation, not a source base: the
+        # base check ignores it while still owning the released line.
+        version.check_base_versions(self.root, config, "2.5.42")
+
     def test_plist_base_and_build_fields_preserve_other_data(self):
         original = {
             "CFBundleShortVersionString": "2.5.42",

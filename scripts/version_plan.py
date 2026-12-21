@@ -51,12 +51,26 @@ FORMATS = {
     "uv-lock",
     "npm-lock",
     "text",
+    "properties",
     "python",
     "plist",
     "pbxproj",
     "yaml",
 }
-VALUES = {"base", "full", "package", "build", "apple-build"}
+# Platform representations of the frozen identity. `major`/`minor`/`patch` exist
+# for formats whose own version field is a number, such as a Roku manifest's
+# major_version/minor_version, so a consumer never edits them by hand.
+VALUES = {
+    "base",
+    "full",
+    "package",
+    "build",
+    "apple-build",
+    "major",
+    "minor",
+    "patch",
+}
+PROPERTIES_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*\Z", re.ASCII)
 ARTIFACT_FORMATS = {
     "oci",
     "json",
@@ -200,7 +214,7 @@ def _artifact_declaration(item):
 def _input_declaration(item):
     """Require an explicit selector for each owned source format."""
     kind = item["format"]
-    if kind in {"json", "toml", "python", "plist", "pbxproj", "yaml"}:
+    if kind in {"json", "toml", "properties", "python", "plist", "pbxproj", "yaml"}:
         require("field" in item, f"{kind} requires an explicit field")
     if kind in {"cargo-lock", "uv-lock", "npm-lock", "pbxproj"}:
         require(
@@ -208,7 +222,7 @@ def _input_declaration(item):
         )
     if kind in {"text", "cargo-lock", "uv-lock", "npm-lock"}:
         require("field" not in item, f"{kind} does not accept field")
-    if kind in {"text", "python", "plist", "yaml"}:
+    if kind in {"text", "properties", "python", "plist", "yaml"}:
         require("package" not in item, f"{kind} does not accept package")
 
 
@@ -494,12 +508,18 @@ def projections(
     if build is not None and 0 < build <= 99_990_000:
         n = build - 1
         apple = f"{n // 10000 + 1}.{n // 100 % 100}.{n % 100}"
+    major, minor, patch = (int(part) for part in plan["base_version"].split("."))
     return {
         "base": plan["base_version"],
         "full": plan["version"],
         "package": package,
         "build": build,
         "apple-build": apple,
+        # Numeric platform fields carry the released line, so a channel
+        # suffix can never reach a format that accepts integers only.
+        "major": major,
+        "minor": minor,
+        "patch": patch,
     }
 
 
@@ -888,6 +908,54 @@ def _toml_edit(raw, declaration, value):  # pylint: disable=too-many-locals,too-
     return result.encode(), [old]
 
 
+def _properties_edit(raw, declaration, value):
+    """Rewrite exactly one key=value entry and preserve every other byte.
+
+    This covers the `key=value` files platform toolchains require: a Roku
+    `app/manifest` and a Gradle `version.properties`. Duplicate keys are rejected
+    because a reader would silently take a different one than this edit changed.
+    """
+    key = declaration["field"]
+    require(
+        isinstance(key, str) and PROPERTIES_KEY.fullmatch(key),
+        "Properties selector must be one bare key",
+    )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise VersionError("Properties input must be UTF-8 without a BOM") from error
+    require(
+        not text.startswith("\ufeff") and "\0" not in text,
+        "Properties input must be UTF-8 without a BOM",
+    )
+    matches = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        match = re.fullmatch(r"([ \t]*)([^=:\s][^=:]*?)[ \t]*([=:])([ \t]*)(.*)", body)
+        if match and match.group(2) == key:
+            matches.append((offset + match.start(5), offset + match.end(5)))
+        offset += len(line)
+    require(
+        len(matches) == 1,
+        f"Properties version key must appear exactly once: {key}",
+    )
+    start, end = matches[0]
+    old = text[start:end]
+    require(
+        old and old == old.strip() and not any(c in old for c in "\\#!"),
+        f"Properties value for {key} must be one plain token",
+    )
+    replacement = str(_scalar(value, old))
+    require(
+        replacement
+        and replacement == replacement.strip()
+        and not any(c in replacement for c in "\\#!\r\n"),
+        f"Properties projection for {key} is not a plain token",
+    )
+    return (text[:start] + replacement + text[end:]).encode("utf-8"), [old]
+
+
 def _python_edit(raw, declaration, value):
     name = declaration["field"]
     require(
@@ -1186,6 +1254,8 @@ def _edit(raw, declaration, value):
         return _json_edit(raw, declaration, value)
     if kind in {"toml", "cargo-lock", "uv-lock"}:
         return _toml_edit(raw, declaration, value)
+    if kind == "properties":
+        return _properties_edit(raw, declaration, value)
     if kind == "python":
         return _python_edit(raw, declaration, value)
     if kind == "plist":

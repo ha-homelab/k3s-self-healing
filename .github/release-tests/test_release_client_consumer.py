@@ -83,6 +83,53 @@ class ClientTest(unittest.TestCase):
                         client.resolve_version({"version_file": name}), "1.2.3"
                     )
 
+    def test_declared_owned_fields_supply_the_base_for_any_format(self):
+        """A policy that owns the fields resolves the base through its adapter."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "version.properties").write_text(
+                "versionName=1.2.3\nversionCode=13\n"
+            )
+            config = {
+                "version_file": "version.properties",
+                "versioning": {
+                    "schema": 1,
+                    "promotion": "promote-bytes",
+                    "files": [
+                        {
+                            "path": "version.properties",
+                            "format": "properties",
+                            "field": "versionName",
+                            "value": "base",
+                        },
+                        {
+                            "path": "version.properties",
+                            "format": "properties",
+                            "field": "versionCode",
+                            "value": "build",
+                        },
+                    ],
+                },
+            }
+            with mock.patch.object(client, "ROOT", root):
+                self.assertEqual(client.resolve_version(config), "1.2.3")
+
+    def test_tag_derived_policy_without_a_version_file_still_resolves(self):
+        """A versioning policy that declares no committed base keeps tag resolution."""
+        config = {
+            "version_from_tags": True,
+            "versioning": {
+                "schema": 1,
+                "promotion": "promote-bytes",
+                "files": [
+                    {"path": "package.json", "format": "json", "field": "version"}
+                ],
+            },
+        }
+        with mock.patch.object(client, "next_tag_version", return_value="1.2.4") as tags:
+            self.assertEqual(client.resolve_version(config), "1.2.4")
+        tags.assert_called_once_with()
+
     def test_stamped_single_source_tree_reports_the_plan_identity(self):
         """A stamped tree carries the candidate version, so the plan supplies it."""
         with tempfile.TemporaryDirectory() as temp:

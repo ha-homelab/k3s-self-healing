@@ -70,13 +70,16 @@ class HTTPTransportTests(unittest.TestCase):
                 b'{"errors":["HTTP 404: permission denied"]}',
                 b'{"message":"HTTP 404: first line\\ncontinued"}',
             ):
-                for operation in (
-                    lambda: self.github.optional("git/ref/tags/v1.2.3"),
-                    lambda: rc.ensure_absent(self.github, "v1.2.3"),
+                for operation, path in (
+                    (lambda: self.github.optional("git/ref/tags/v1.2.3"),
+                     "git/ref/tags/v1.2.3"),
+                    (lambda: rc.ensure_absent(self.github, "v1.2.3"),
+                     "releases/tags/v1.2.3"),
                 ):
                     with self.subTest(status=status, body=body, operation=operation):
                         with (
-                            patch.object(rc, "run_process", side_effect=self.failure(status, body)),
+                            patch.object(rc, "run_process",
+                                         side_effect=self.failure(status, body, path=path)),
                             patch("time.sleep"),
                             self.assertRaises(rc.GitHubError) as error,
                         ):

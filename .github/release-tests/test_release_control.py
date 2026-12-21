@@ -253,6 +253,7 @@ class MetadataReadRetryTests(unittest.TestCase):
                 self.subTest(message=message),
                 patch.object(rc, "run_process", side_effect=self.failed_request(
                     message, status=502 if attempts == 3 else 403,
+                    path="releases/tags/v1.2.3",
                 )) as run,
                 patch.object(rc.time, "sleep"),
                 self.assertRaises(rc.GitHubError) as error,
@@ -287,13 +288,14 @@ class MetadataReadRetryTests(unittest.TestCase):
             b"gh: HTTP 502\nadditional diagnostic\n",
             b"gh: Not Found\nadditional detail (HTTP 404)\n",
         ):
-            for operation in (
-                lambda: gh.optional("git/ref/tags/v1.2.3"),
-                lambda: rc.ensure_absent(gh, "v1.2.3"),
+            for operation, path in (
+                (lambda: gh.optional("git/ref/tags/v1.2.3"), "git/ref/tags/v1.2.3"),
+                (lambda: rc.ensure_absent(gh, "v1.2.3"), "releases/tags/v1.2.3"),
             ):
                 with self.subTest(message=message, operation=operation):
                     with (
-                        patch.object(rc, "run_process", side_effect=self.failed_request(message)) as run,
+                        patch.object(rc, "run_process",
+                                     side_effect=self.failed_request(message, path=path)) as run,
                         patch.object(rc.time, "sleep") as sleep,
                         self.assertRaises(rc.GitHubError) as error,
                     ):
@@ -1535,6 +1537,23 @@ class FakeGitHub:
             if not matches:
                 raise rc.GitHubError("HTTP 404", True)
             return deepcopy(matches[0])
+        if path.startswith("releases/") and method == "GET":
+            release_id = int(path.split("/")[1])
+            if release_id not in self.releases:
+                raise rc.GitHubError("HTTP 404", True)
+            return deepcopy(self.releases[release_id])
+        if path.startswith("git/refs/tags/") and method == "DELETE":
+            self.refs.pop(path.removeprefix("git/refs/tags/"), None)
+            return None
+        if path.startswith("releases/assets/") and method == "DELETE":
+            asset_id = int(path.split("/")[2])
+            for release_id in self.assets:
+                self.assets[release_id] = [
+                    asset for asset in self.assets[release_id]
+                    if asset["id"] != asset_id
+                ]
+            self.files.pop(asset_id, None)
+            return None
         if path == "git/refs" and method == "POST":
             tag = body["ref"].removeprefix("refs/tags/")
             if tag in self.refs:
@@ -1705,10 +1724,17 @@ class ReleaseControlTests(unittest.TestCase):
             for asset in self.gh.assets[stable["id"]]
         }
         self.assertEqual(source, published)
+        uploads = [index for index, write in enumerate(self.gh.writes)
+                   if write[0] == "upload"]
+        tag_writes = [index for index, write in enumerate(self.gh.writes)
+                      if write[0] == "git/refs"]
         self.assertEqual(
-            self.gh.writes[0],
-            ("git/refs", "POST", {"ref": "refs/tags/v1.2.3", "sha": SHA}),
+            [self.gh.writes[index] for index in tag_writes],
+            [("git/refs", "POST", {"ref": "refs/tags/v1.2.3", "sha": SHA})],
         )
+        self.assertTrue(uploads, "publication staged no assets")
+        self.assertGreater(tag_writes[0], max(uploads),
+                           "the version tag was written before its bytes were verified")
         self.assertEqual(self.gh.writes[-1][1], "PATCH")
 
     def test_workflow_drift_rejects_promotion_without_stranding_stable_tag(self):
@@ -2129,7 +2155,7 @@ class ReleaseControlTests(unittest.TestCase):
         """Stable tag collision never overwrites."""
         self.gh.refs["v1.2.3"] = {
             "ref": "refs/tags/v1.2.3",
-            "object": {"type": "commit", "sha": SHA},
+            "object": {"type": "commit", "sha": "b" * 40},
         }
         self.reject_promotion()
 
@@ -2282,6 +2308,13 @@ class ReleaseControlTests(unittest.TestCase):
             "ref": "refs/tags/v2.0.0",
             "object": {"type": "commit", "sha": SHA},
         }
+        self.gh.releases[11] = {
+            "id": 11,
+            "tag_name": "v2.0.0",
+            "target_commitish": SHA,
+            "draft": False,
+            "prerelease": False,
+        }
         for channel in ("beta", "rc"):
             with self.subTest(channel=channel):
                 self.event.write_text(json.dumps({"inputs": {"channel": channel}}))
@@ -2295,7 +2328,7 @@ class ReleaseControlTests(unittest.TestCase):
                     sequence=None,
                     assets=str(self.directory),
                 )
-                with self.assertRaisesRegex(rc.ReleaseError, "Tag already exists"):
+                with self.assertRaisesRegex(rc.ReleaseError, "Release already exists"):
                     rc.candidate(args)
                 self.assertEqual(self.gh.writes, [])
 
@@ -5007,7 +5040,7 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
             with (
                 patch.object(rc, "verify_required_signatures"),
                 patch.object(rc, "reject_restricted_assets"),
-                patch.object(rc, "ensure_absent"),
+                patch.object(rc, "claim_version", return_value=None),
                 patch.object(rc, "check_workflow_publication"),
                 patch.object(rc, "verify_uploaded_asset"),
             ):
@@ -5024,11 +5057,16 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
 
         class Client:
             repo = REPO
+            deletions = []
             tag_sha = SHA
             tag_reads = 0
             publisher_status = "in_progress"
 
             def api(self, path, method="GET", body=None):
+                if method == "DELETE":
+                    # A tag this attempt wrote is withdrawn; nothing was published.
+                    self.deletions.append(path)
+                    return None
                 events.append((path, method))
                 if path == "git/refs" and method == "POST":
                     return {"ref": "refs/tags/v1.2.3"}
@@ -5072,26 +5110,37 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
                 confirm_final_publish=confirm_final_publish,
             )
 
-        self.assertEqual(events[-5:], [
+        self.assertEqual(events[-6:], [
             ("full-publisher-validation", "GET"),
             ("actions/runs/99/attempts/1/jobs", "GET"),
             ("git/ref/tags/v1.2.3", "GET"),
             ("confirm-publisher-attempt", "GET"),
             ("actions/runs/99/attempts/1", "GET"),
+            # The withdrawal reads the tag before removing it.
+            ("git/ref/tags/v1.2.3", "GET"),
         ])
-        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(len(deadlines), 3)
         self.assertIsInstance(deadlines[0], float)
         self.assertEqual(deadlines[0], deadlines[1])
+        # The bounded window covers the two confirmation reads only; the
+        # withdrawal of the tag this attempt wrote runs outside it.
+        self.assertIsNone(deadlines[2])
         self.assertFalse(any(event == ("releases/20", "PATCH") for event in events))
+        self.assertEqual(client.deletions, ["git/refs/tags/v1.2.3"])
 
     def test_full_publish_confirmation_precedes_final_tag_and_move_blocks_patch(self):
         events = []
 
         class Client:
             repo = REPO
+            deletions = []
             tag_sha = SHA
 
             def api(self, path, method="GET", body=None):
+                if method == "DELETE":
+                    # A tag this attempt wrote is withdrawn; nothing was published.
+                    self.deletions.append(path)
+                    return None
                 events.append((path, method))
                 if path == "git/refs" and method == "POST":
                     return {"ref": "refs/tags/v1.2.3"}
@@ -5127,7 +5176,7 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
             with (
                 patch.object(rc, "verify_required_signatures"),
                 patch.object(rc, "reject_restricted_assets"),
-                patch.object(rc, "ensure_absent"),
+                patch.object(rc, "claim_version", return_value=None),
                 patch.object(rc, "check_workflow_publication"),
                 patch.object(rc, "verify_uploaded_asset"),
                 self.assertRaisesRegex(rc.ReleaseError, "Tag moved before publication"),
@@ -5137,12 +5186,16 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
                     confirm_publish=confirm_publish,
                     confirm_final_publish=confirm_final_publish,
                 )
-        self.assertEqual(events[-2:], [
+        self.assertEqual(events[-3:], [
             ("full-confirm", "READ"),
+            ("git/ref/tags/v1.2.3", "GET"),
+            # The withdrawal reads the tag, finds it naming another commit, and
+            # leaves that ref alone.
             ("git/ref/tags/v1.2.3", "GET"),
         ])
         self.assertNotIn(("exact-attempt-confirm", "READ"), events)
         self.assertNotIn(("releases/20", "PATCH"), events)
+        self.assertEqual(client.deletions, [])
 
     def test_tag_moved_during_final_publish_confirmation_blocks_patch(self):
         """Recheck the release tag after final publisher/source reads."""
@@ -5150,10 +5203,15 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
 
         class Client:
             repo = REPO
+            deletions = []
             tag_sha = SHA
             tag_reads = 0
 
             def api(self, path, method="GET", body=None):
+                if method == "DELETE":
+                    # A tag this attempt wrote is withdrawn; nothing was published.
+                    self.deletions.append(path)
+                    return None
                 events.append((path, method))
                 if path == "git/refs" and method == "POST":
                     return {"ref": "refs/tags/v1.2.3"}
@@ -5184,13 +5242,17 @@ class PublishBoundaryOrderingTests(unittest.TestCase):
         with self.assertRaisesRegex(rc.ReleaseError, "Tag moved before publication"):
             self._publish_package(client, confirm_final_publish=confirm_final_publish)
 
-        self.assertEqual(client.tag_reads, 2)
-        self.assertEqual(events[-3:], [
+        # Two reads inside the bounded window, then the withdrawal's read.
+        self.assertEqual(client.tag_reads, 3)
+        self.assertEqual(events[-4:], [
             ("git/ref/tags/v1.2.3", "GET"),
             ("final-source-ref-read", "GET"),
             ("git/ref/tags/v1.2.3", "GET"),
+            # The withdrawal reads the tag, finds the foreign commit, leaves it.
+            ("git/ref/tags/v1.2.3", "GET"),
         ])
         self.assertNotIn(("releases/20", "PATCH"), events)
+        self.assertEqual(client.deletions, [])
 
 
 if __name__ == "__main__":

@@ -127,6 +127,13 @@ def verify_required_signatures(directory: Path, repo: str, sha: str) -> None:
     verify(directory, policy, sha)
 VERSION_PATTERN = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 VERSION_RE = re.compile(VERSION_PATTERN, re.ASCII)
+# A cycle opened by the estate's post-release bump pass carries this marker under
+# `### Upgrade` and `### Security` until the release owner writes them. Those two are
+# judgements - "no migration required" is true or it is not - and a pass that has
+# never run the software may not write them, so it names the person who may. A stable
+# publish refuses the marker; prerelease channels may ship it, because they publish
+# daily and must not stop on a note a human has not written yet.
+RELEASE_OWNER_MARKER = "TODO(release-owner)"
 TAG_RE = re.compile(
     "v"
     + VERSION_PATTERN
@@ -155,6 +162,13 @@ API_PATHS = {
     "POST": (r"(?:git/refs|releases)",),
     "PATCH": (r"releases/[1-9]\d*",),
     "PUT": (r"contents/release-version-state\.json",),
+    # Removal is limited to the two objects one failed attempt created and
+    # published nothing with: the version tag this attempt wrote and the
+    # attachment holding its unverified bytes.
+    "DELETE": (
+        "git/refs/tags/" + TAG_RE.pattern,
+        r"releases/assets/[1-9]\d*",
+    ),
 }
 API_MODES = {
     "json": [],
@@ -249,6 +263,8 @@ class CreateReadback:
         self.remaining -= len(result.stdout or b"") + len(result.stderr or b"")
         require(self.remaining >= 0, CREATE_READBACK_RESPONSE_LIMIT_ERROR)
         status, body = github_http_response(result.stdout or b"")
+        if status == 404 and result.returncode == 0:
+            raise GitHubError("Create readback GET reports a missing resource", True)
         require(result.returncode == 0 and status == 200, "Create readback GET failed")
         header = (result.stdout or b"")[:len(result.stdout or b"") - len(body)]
         return parse_json(body, "create readback"), header
@@ -1138,7 +1154,7 @@ class GitHub:
             "API endpoint cannot traverse repository paths",
         )
         require(
-            (method == "GET" and body is None)
+            (method in {"GET", "DELETE"} and body is None)
             or (method in {"POST", "PATCH", "PUT"} and isinstance(body, dict)),
             "API body does not match its method",
         )
@@ -1173,6 +1189,7 @@ class GitHub:
             "POST": ["--method", "POST"],
             "PATCH": ["--method", "PATCH"],
             "PUT": ["--method", "PUT"],
+            "DELETE": ["--method", "DELETE"],
         }[method]
         return [
             "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
@@ -2682,10 +2699,19 @@ def wait_for_executing_run(
 
 
 def closed_push_cycle(gh: GitHub, base: str, kind: str) -> JSONObject | None:
-    """Stop automatic betas for an occupied stable version before any build."""
+    """Stop automatic betas only for a stable version that was published.
+
+    A tag on its own is what a publication that failed before its release
+    object existed leaves behind. It published nothing and holds no bytes, so
+    it does not close the cycle: the version is still waiting to be finished,
+    and refusing every later candidate for it is how one failed attempt spent
+    the number.
+    """
     if kind != "push":
         return None
     tag = f"v{version(base)}"
+    if published_release(gh, tag) is None:
+        return None
     try:
         ref = cast(JSONObject, gh.api(f"git/ref/tags/{quote(tag, safe='')}"))
     except GitHubError as error:
@@ -2716,20 +2742,200 @@ def closed_push_cycle(gh: GitHub, base: str, kind: str) -> JSONObject | None:
     }
 
 
+def published_release(gh: GitHub, tag: str) -> JSONObject | None:
+    """Return the public release at this tag, if one exists.
+
+    A draft is not a publication: the releases-by-tag endpoint answers 404 for
+    one and its inventory is read separately, which is what lets a finished
+    attempt adopt what a failed one left behind.
+    """
+    return cast(JSONObject, gh.optional(f"releases/tags/{quote(tag, safe='')}"))
+
+
+def unpublished_draft(gh: GitHub, tag: str) -> JSONObject | None:
+    """Return an earlier attempt's draft release at this tag, if one exists."""
+    drafts = [
+        release for release in gh.pages("releases")
+        if release.get("tag_name") == tag and release.get("draft") is True
+    ]
+    require(len(drafts) <= 1, f"More than one draft release exists: {tag}")
+    return drafts[0] if drafts else None
+
+
 def ensure_absent(gh: GitHub, tag: str) -> None:
-    """Refuse existing tags, published releases and hidden release drafts."""
+    """Refuse a version that is already published.
+
+    A version is spent by its release, never by the tag or the draft a failed
+    attempt left behind: those carry no published bytes and are adopted by
+    `require_publishable` once the publication proves they belong to its own
+    source commit. Guarding re-publication is what this owes callers.
+    """
     require(
-        gh.optional(f"git/ref/tags/{quote(tag, safe='')}") is None,
-        f"Tag already exists: {tag}",
-    )
-    require(
-        gh.optional(f"releases/tags/{quote(tag, safe='')}") is None,
+        published_release(gh, tag) is None,
         f"Release already exists: {tag}",
     )
-    # GitHub's releases-by-tag endpoint can hide drafts. Explicitly check them.
+
+
+def claim_version(gh: GitHub, tag: str, sha: str) -> JSONObject | None:
+    """Claim one unpublished version for this source commit.
+
+    The version is refused only when something published it, or when the tag or
+    the draft an earlier attempt left behind belongs to another commit. Either
+    leftover is adopted otherwise: a tag with no release and a draft release name
+    bytes nobody received, and refusing them is what made one failed attempt
+    spend the number for ever.
+    """
+    require(published_release(gh, tag) is None, f"Release already exists: {tag}")
+    draft = unpublished_draft(gh, tag)
+    if draft is not None:
+        require(
+            draft.get("target_commitish") == sha,
+            f"Unpublished draft release at {tag} belongs to another source "
+            f"({draft.get('target_commitish')!r}, this publication is {sha}). "
+            "Publish from that commit or remove that draft deliberately",
+        )
+    ref = gh.optional(f"git/ref/tags/{quote(tag, safe='')}")
+    if ref is not None:
+        require(
+            isinstance(ref, dict)
+            and ref.get("ref") == f"refs/tags/{tag}"
+            and isinstance(ref.get("object"), dict)
+            and cast(JSONObject, ref["object"]).get("type") == "commit"
+            and isinstance(cast(JSONObject, ref["object"]).get("sha"), str),
+            f"Invalid tag response for {tag}",
+        )
+        tagged = cast(str, cast(JSONObject, ref["object"])["sha"])
+        require(
+            tagged == sha,
+            f"Tag {tag} names {tagged}, this publication is {sha}. That tag carries "
+            "no release, so publish from the commit it names rather than this one",
+        )
+    return draft
+
+
+def _open_draft(
+    gh: GitHub, tag: str, sha: str, draft: JSONObject | None, payload: JSONObject,
+    confirm_create: Callable[[CreateReadback], None] | None,
+) -> tuple[JSONObject, bool]:
+    """Finish the draft an earlier attempt left unpublished, or create one.
+
+    A draft published nothing, so completing it spends no new version number.
+    The second value reports a resumed draft, whose attachments this attempt has
+    to replace rather than trust.
+    """
+    if draft is not None:
+        release_id = positive(draft.get("id"), RELEASE_ID_LABEL)
+        release = cast(JSONObject, gh.api(f"releases/{release_id}"))
+        require(
+            isinstance(release, dict)
+            and release.get("draft") is True
+            and release.get("tag_name") == tag
+            and release.get("published_at") is None
+            and release.get("target_commitish") == sha,
+            "Draft release changed while resuming publication",
+        )
+        print(
+            f"Resuming the unpublished draft release {release_id} of {tag}",
+            file=sys.stderr,
+        )
+        return release, True
+    if confirm_create is None:
+        return cast(JSONObject, gh.api("releases", "POST", payload)), False
+    try:
+        return gh.create_release_once(payload), False
+    except AmbiguousCreate as error:
+        print(f"{error}; checking only this call's draft without replay", file=sys.stderr)
+        return _reconcile_created_release(gh, payload, confirm_create), False
+
+
+def _attach_verified_assets(
+    gh: GitHub, tag: str, release_id: int, directory: Path, *, resumed: bool
+) -> None:
+    """Make the draft carry exactly the staged bytes, then re-download each one.
+
+    Attachments a resumed draft already holds are removed rather than trusted,
+    so the published inventory is the set this attempt verified.
+    """
+    if resumed:
+        for item in gh.pages(f"releases/{release_id}/assets"):
+            gh.api(
+                f"releases/assets/{positive(item.get('id'), 'release asset ID')}",
+                "DELETE",
+            )
+    for path in sorted(directory.iterdir()):
+        gh.upload(tag, path, release_id=release_id)
+    uploaded = gh.pages(f"releases/{release_id}/assets")
+    expected = {path.name: path for path in directory.iterdir()}
     require(
-        not any(release.get("tag_name") == tag for release in gh.pages("releases")),
-        f"Draft release already exists: {tag}",
+        len(uploaded) == len(expected)
+        and {item.get("name") for item in uploaded} == set(expected),
+        "Uploaded asset inventory mismatch; draft left unpublished",
+    )
+    # Each asset can consume at most one full payload per bounded GET attempt.
+    # Failed prefixes remain charged; caller-supplied download caps are unchanged.
+    budget = DownloadBudget(sum(path.stat().st_size for path in expected.values()) * API_READ_ATTEMPTS)
+    for item in uploaded:
+        verify_uploaded_asset(gh, item, expected[cast(str, item["name"])], budget=budget)
+
+
+def _publish_tag(gh: GitHub, tag: str, sha: str) -> bool:
+    """Write the version tag once every byte the release carries is proven.
+
+    Returns True only when this attempt created the ref, so a failure after it
+    removes exactly what it added and nothing else.
+    """
+    try:
+        gh.api("git/refs", "POST", {"ref": f"refs/tags/{tag}", "sha": sha})
+        return True
+    except GitHubError:
+        # The tag may already stand from an attempt that died after writing it.
+        ref = gh.optional(f"git/ref/tags/{quote(tag, safe='')}")
+        if ref is None:
+            raise
+        require(
+            isinstance(ref, dict)
+            and ref.get("ref") == f"refs/tags/{tag}"
+            and isinstance(ref.get("object"), dict)
+            and cast(JSONObject, ref["object"]).get("sha") == sha,
+            f"Tag {tag} was created at another commit during publication; "
+            "draft left unpublished",
+        )
+        return False
+
+
+def _discard_unpublished_tag(gh: GitHub, tag: str, sha: str) -> str:
+    """Remove a tag this attempt wrote, while it still names this attempt's source.
+
+    A tag that moved was replaced by someone else's ref, which is not this
+    attempt's to delete. Best effort by design: a runner that dies cannot clean
+    up, which is why `claim_version` adopts a tag left standing instead of
+    refusing the version for ever.
+    """
+    try:
+        ref: object = gh.api(f"git/ref/tags/{quote(tag, safe='')}")
+    except GitHubError as error:
+        if error.not_found:
+            return ""
+        print(f"Could not read tag {tag} after the failure: {error}", file=sys.stderr)
+        return ""
+    except OSError as error:
+        print(f"Could not read tag {tag} after the failure: {error}", file=sys.stderr)
+        return ""
+    if (not isinstance(ref, dict) or not isinstance(ref.get("object"), dict)
+            or cast(JSONObject, ref["object"]).get("sha") != sha):
+        print(
+            f"Tag {tag} no longer names this publication's source; leaving it in place",
+            file=sys.stderr,
+        )
+        return ""
+    try:
+        gh.api(f"git/refs/tags/{quote(tag, safe='')}", "DELETE")
+    except (ReleaseError, OSError) as error:
+        print(f"Could not remove tag {tag} after the failure: {error}", file=sys.stderr)
+        return ""
+    return (
+        f" Cleanup removed tag {tag}, which this attempt wrote and published nothing "
+        "under, so this version can be published again"
     )
 
 
@@ -3092,6 +3298,27 @@ def release_notes(gh: GitHub, tag: str, sha: str, provenance: str) -> str:
     return body
 
 
+def require_release_owner_notes(prerelease: bool, body: str) -> None:
+    """Refuse a stable release that would publish the placeholder a cycle opens with.
+
+    A cycle opened by the post-release bump pass carries `TODO(release-owner)` under
+    `### Upgrade` and `### Security`, and a prerelease channel publishes it: nightlies
+    and betas run daily and must not stop on a note a human has not written yet, and a
+    checkout's own release-note suite validates every tag form with that answer. A
+    stable release is the one place the marker must never reach, because it is the
+    release a person reads and because there is no later run to correct it. So the
+    refusal sits in the publisher, where `prerelease` is already known and where
+    `release_versioned` and every other publisher meet.
+    """
+    if prerelease:
+        return
+    require(
+        RELEASE_OWNER_MARKER not in body,
+        f"A stable release may not publish the {RELEASE_OWNER_MARKER} placeholder: `### Upgrade`"
+        " and `### Security` are the release owner's guidance, not a note a pass invented",
+    )
+
+
 def publish(
     gh: GitHub, tag: str, sha: str, directory: Path, prerelease: bool, body: str
 ) -> JSONObject:
@@ -3151,11 +3378,20 @@ def _reconcile_created_release(
     require(release.get("author") == listed.get("author"), "Create readback author differs from inventory")
     require(not readback.pages(f"releases/{release_id}/assets"), "Create readback draft is not empty")
     tag = payload["tag_name"]
-    ref = readback.json(f"git/ref/tags/{tag}")
-    require(isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}"
-            and isinstance(ref.get("object"), dict)
-            and ref["object"].get("type") == "commit"
-            and ref["object"].get("sha") == payload["target_commitish"],
+    # The version tag is written after the bytes are verified, so an absent ref is
+    # the state this readback expects; a ref that exists must still name exactly
+    # this publication's source. `confirm_tag` proves the ref it writes later.
+    try:
+        ref: object = readback.json(f"git/ref/tags/{tag}")
+    except GitHubError as error:
+        if not error.not_found:
+            raise
+        ref = None
+    require(ref is None
+            or (isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}"
+                and isinstance(ref.get("object"), dict)
+                and ref["object"].get("type") == "commit"
+                and ref["object"].get("sha") == payload["target_commitish"]),
             "Create readback tag source changed")
     confirm(readback)
     final = checked_release(readback.json(f"releases/{release_id}"))
@@ -3177,73 +3413,75 @@ def _publish_prepared(
     Callers that maintain publication state prepare notes before their first
     persistent write. Keep mutable tag/workflow authorization checks here too.
     """
+    require_release_owner_notes(prerelease, body)
     verify_required_signatures(directory, gh.repo, sha)
     reject_restricted_assets(path.name for path in directory.iterdir())
-    ensure_absent(gh, tag)
+    draft = claim_version(gh, tag, sha)
     check_workflow_publication(gh, sha)
-    cast(
-        JSONObject, gh.api("git/refs", "POST", {"ref": f"refs/tags/{tag}", "sha": sha})
-    )
     payload: JSONObject = {"tag_name": tag, "target_commitish": sha, "name": tag,
                            "body": body, "draft": True, "prerelease": prerelease,
                            "make_latest": "false"}
-    if confirm_create is None:
-        release = cast(JSONObject, gh.api("releases", "POST", payload))
-    else:
-        try:
-            release = gh.create_release_once(payload)
-        except AmbiguousCreate as error:
-            print(f"{error}; checking only this call's draft without replay", file=sys.stderr)
-            release = _reconcile_created_release(gh, payload, confirm_create)
-    require(
-        release.get("draft") is True and release.get("tag_name") == tag,
-        "Unexpected draft release response",
-    )
-    release_id = positive(release.get("id"), RELEASE_ID_LABEL)
-    for path in sorted(directory.iterdir()):
-        gh.upload(tag, path, release_id=release_id)
-    uploaded = gh.pages(f"releases/{release_id}/assets")
-    expected = {path.name: path for path in directory.iterdir()}
-    require(
-        len(uploaded) == len(expected)
-        and {item.get("name") for item in uploaded} == set(expected),
-        "Uploaded asset inventory mismatch; draft left unpublished",
-    )
-    # Each asset can consume at most one full payload per bounded GET attempt.
-    # Failed prefixes remain charged; caller-supplied download caps are unchanged.
-    budget = DownloadBudget(sum(path.stat().st_size for path in expected.values()) * API_READ_ATTEMPTS)
-    for item in uploaded:
-        verify_uploaded_asset(gh, item, expected[cast(str, item["name"])], budget=budget)
-    def confirm_tag() -> None:
-        ref = cast(JSONObject, gh.api(f"git/ref/tags/{quote(tag, safe='')}"))
-        require(
-            isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}"
-            and isinstance(ref.get("object"), dict)
-            and cast(JSONObject, ref["object"]).get("type") == "commit"
-            and cast(JSONObject, ref["object"]).get("sha") == sha,
-            "Tag moved before publication; draft left unpublished",
-        )
-
-    # Run full publisher/provenance validation before the final shared 12-second
-    # read deadline; it can require aggregate and paginated jobs reads. Within
-    # that deadline, recheck the tag, run the optional final confirmation
-    # callback, then recheck the tag again immediately before the public PATCH.
-    # The callback may GET the exact publisher attempt, default branch and
-    # source ref, during which the tag could move. GitHub has no conditional
-    # PATCH that binds those observations, so the checks and flip are not atomic.
-    if confirm_publish is not None:
-        confirm_publish()
-    deadline = time.monotonic() + FINAL_PUBLICATION_READ_TIMEOUT
-    deadline_token = _API_READ_DEADLINE.set(deadline)
+    published_tag = False
     try:
-        confirm_tag()
-        if confirm_final_publish is not None:
-            confirm_final_publish()
+        release, resumed = _open_draft(gh, tag, sha, draft, payload, confirm_create)
+        require(
+            release.get("draft") is True and release.get("tag_name") == tag,
+            "Unexpected draft release response",
+        )
+        release_id = positive(release.get("id"), RELEASE_ID_LABEL)
+        _attach_verified_assets(gh, tag, release_id, directory, resumed=resumed)
+        # The tag is written last, once the release object exists and carries
+        # every verified byte: until then the version must stay free to publish
+        # again, and a tag with no release behind it is exactly what made a
+        # failed attempt spend the number for ever.
+        published_tag = _publish_tag(gh, tag, sha)
+
+        def confirm_tag() -> None:
+            ref = cast(JSONObject, gh.api(f"git/ref/tags/{quote(tag, safe='')}"))
+            require(
+                isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}"
+                and isinstance(ref.get("object"), dict)
+                and cast(JSONObject, ref["object"]).get("type") == "commit"
+                and cast(JSONObject, ref["object"]).get("sha") == sha,
+                "Tag moved before publication; draft left unpublished",
+            )
+
+        # Run full publisher/provenance validation before the final shared
+        # 12-second read deadline; it can require aggregate and paginated jobs
+        # reads. Within that deadline, recheck the tag, run the optional final
+        # confirmation callback, then recheck the tag again immediately before
+        # the public PATCH. The callback may GET the exact publisher attempt,
+        # default branch and source ref, during which the tag could move.
+        # GitHub has no conditional PATCH that binds those observations, so the
+        # checks and flip are not atomic.
+        if confirm_publish is not None:
+            confirm_publish()
+        deadline = time.monotonic() + FINAL_PUBLICATION_READ_TIMEOUT
+        deadline_token = _API_READ_DEADLINE.set(deadline)
+        try:
             confirm_tag()
-        require(time.monotonic() < deadline,
-                "Final publication checks exceeded deadline; draft left unpublished")
-    finally:
-        _API_READ_DEADLINE.reset(deadline_token)
+            if confirm_final_publish is not None:
+                confirm_final_publish()
+                confirm_tag()
+            require(time.monotonic() < deadline,
+                    "Final publication checks exceeded deadline; draft left unpublished")
+        finally:
+            _API_READ_DEADLINE.reset(deadline_token)
+    except Exception as error:
+        cleared = _discard_unpublished_tag(gh, tag, sha) if published_tag else ""
+        if not cleared:
+            raise
+        if isinstance(error, GitHubError):
+            raise GitHubError(f"{error}.{cleared}", error.not_found) from error
+        raise ReleaseError(f"{error}.{cleared}") from error
+    except BaseException:
+        # A cancellation reaches here without a message to amend; the draft and
+        # any tag it left are the next attempt's to adopt.
+        if published_tag:
+            _discard_unpublished_tag(gh, tag, sha)
+        raise
+    # Nothing is removed once this request is sent: it may have published the
+    # release, and a live release is not this attempt's to delete.
     result = cast(
         JSONObject,
         gh.api(
@@ -3253,6 +3491,7 @@ def _publish_prepared(
                 "draft": False,
                 "prerelease": prerelease,
                 "make_latest": "false" if prerelease else "true",
+                "body": body,
             },
         ),
     )
