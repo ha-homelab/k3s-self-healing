@@ -1,6 +1,70 @@
 # Changelog
 
-## [0.2.5] - Unreleased
+## [0.2.6] - Unreleased
+
+### Changed
+
+- chore(deps): update github actions and reusable workflows (#148)
+- ci: render the toolkit pin at e8b0536b (#149)
+- ci: render the toolkit pin at cb4d137b (#147)
+- ci: render the toolkit pin at f54b96a9 (#146)
+- ci: render the toolkit pin at 16fa162d (#145)
+- ci: render the toolkit pin at 938ad185 (#144)
+- chore(deps): update application dependencies (#134)
+- ci: render the toolkit pin at fb307909 (#143)
+- publication: approve rendered files by the render's record, not the inventory (#142)
+- fix(publication): record the nine files the ef16a77c render added (#141)
+- ci: render the toolkit pin at ef16a77c (#140)
+- ci: render the toolkit pin at 9a977edb (#139)
+- ci: render the toolkit pin at 519b64d2 (#138)
+- ci: render the toolkit pin at 4f9519d2 (#137)
+- ci: render the toolkit pin at 193c1c98 (#136)
+- ci: render the toolkit pin at 5dbab6f5 (#135)
+- ci: render the toolkit pin at 83e3e723 (#132)
+- ci: render the toolkit pin at 6340be59 (#131)
+- chore(deps): update github actions and reusable workflows (#130)
+- chore(deps): update github actions and reusable workflows (#128)
+- ci: publish the rendered release tooling, and read the pin the policy records (#129)
+- ci: render at toolkit 4ca9fd7b (six-tier runner ladder) (#127)
+- chore(deps): update application dependencies (#126)
+- ci: record the toolkit revision the workflows run (#125)
+- chore(deps): update github actions and reusable workflows (#124)
+- ci(sonar): add .sonarcloud.properties for the duplication ceiling (#123)
+- chore(deps): update github actions and reusable workflows (#122)
+- chore(ci): move the toolkit pin to 4978df4 (#121)
+- chore(ci): render the release tooling from the current toolkit revision (#120)
+- test: check the callers against the revision the tree records (#119)
+- ci: move the vendored toolkit files to the current revision (#118)
+- ci: move the CodeQL action onto the current patch release (#117)
+- fix(ci): pin the metadata callers to the vendored revision and follow the Go bump (#116)
+- fix(ci): restore the caller input and retire the backport tests (#115)
+- ci: declare the single-entry release queue and re-render the toolkit (#114)
+- ci: declare the single-entry release queue and re-render the toolkit (#113)
+- chore(ci): pin the v0.1.17 toolkit revision and re-render (#111)
+- chore: bump Go toolchain to 1.27.5 (#109)
+- feat(native-backup): review the Home Assistant 2026.12.2 contract (#108)
+- fix: preserve merge-wait prefix on confirmed merge resume (#107)
+- feat: generate the reviewed backup profile in Core update proposals (#106)
+- chore(ci): pin the released toolkit revision and add the vendored drift check (#105)
+- fix(ci): let the release gate use the shared runner ladder (#104)
+- chore(deps): update application dependencies (#103)
+- fix(release): publish stable without an environment reviewer rule (#102)
+- chore(deps): update application dependencies (#101)
+- chore(deps): update github actions and reusable workflows (#100)
+- chore: ignore AGENTS.md and logs directory
+- chore(deps): update github actions and reusable workflows (#99)
+- chore(deps): update github actions and reusable workflows (#98)
+- chore(deps): update github actions and reusable workflows
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [0.2.5] - 2026-12-06
 
 ### Removed
 
